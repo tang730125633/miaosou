@@ -1,3 +1,4 @@
+use crate::{dpi, theme};
 use std::{path::Path, ptr::null_mut};
 use windows_sys::Win32::{
     Foundation::*, Graphics::Gdi::*, System::LibraryLoader::*, UI::WindowsAndMessaging::*,
@@ -17,12 +18,25 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESU
         return DefWindowProcW(h, msg, w, l);
     }
     match msg {
+        WM_DPICHANGED => {
+            let v = &mut *ptr;
+            let old = v.font;
+            v.font = theme::font_at(20, 400, (w & 0xffff) as u32);
+            if !v.edit.is_null() {
+                SendMessageW(v.edit, WM_SETFONT, v.font as usize, 1);
+            }
+            DeleteObject(old as _);
+            dpi::accept_rect(h, l);
+            SendMessageW(h, WM_SIZE, 0, 0);
+            0
+        }
         WM_SIZE => {
             let v = &*ptr;
             if !v.edit.is_null() {
                 let mut r: RECT = std::mem::zeroed();
                 GetClientRect(h, &mut r);
-                MoveWindow(v.edit, 12, 12, r.right - 24, r.bottom - 24, 1);
+                let (w, height) = dpi::client(h);
+                dpi::move_window(v.edit, 12, 12, w - 24, height - 24, 1);
             }
             InvalidateRect(h, null_mut(), 1);
             0
@@ -87,6 +101,12 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESU
 }
 pub unsafe fn show(owner: HWND, path: &str) -> Result<HWND, String> {
     let content = preview::load(Path::new(path))?;
+    show_content(owner, &format!("预览 · {path}"), content)
+}
+pub unsafe fn show_text(owner: HWND, title: &str, text: String) -> Result<HWND, String> {
+    show_content(owner, title, Preview::Text(text))
+}
+unsafe fn show_content(owner: HWND, title: &str, content: Preview) -> Result<HWND, String> {
     let class = wide("ZelFindPreview");
     let instance = GetModuleHandleW(null_mut());
     let wc = WNDCLASSW {
@@ -102,7 +122,7 @@ pub unsafe fn show(owner: HWND, path: &str) -> Result<HWND, String> {
     let h = CreateWindowExW(
         0,
         class.as_ptr(),
-        wide(&format!("预览 · {path}")).as_ptr(),
+        wide(title).as_ptr(),
         WS_OVERLAPPEDWINDOW,
         CW_USEDEFAULT,
         CW_USEDEFAULT,
@@ -116,22 +136,7 @@ pub unsafe fn show(owner: HWND, path: &str) -> Result<HWND, String> {
     if h.is_null() {
         return Err("无法创建预览窗口".into());
     }
-    let font = CreateFontW(
-        -20,
-        0,
-        0,
-        0,
-        400,
-        0,
-        0,
-        0,
-        DEFAULT_CHARSET as u32,
-        0,
-        0,
-        0,
-        0,
-        wide("Microsoft YaHei UI").as_ptr(),
-    );
+    let font = theme::font_for(h, 20, 400);
     let edit = if let Preview::Text(ref text) = content {
         let e = CreateWindowExW(
             0,
@@ -166,6 +171,7 @@ pub unsafe fn show(owner: HWND, path: &str) -> Result<HWND, String> {
             font,
         })) as isize,
     );
+    dpi::initial(h, 850, 650);
     SendMessageW(h, WM_SIZE, 0, 0);
     ShowWindow(h, SW_SHOW);
     Ok(h)

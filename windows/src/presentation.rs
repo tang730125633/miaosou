@@ -2,7 +2,8 @@ use crate::core::romanize;
 pub fn segments(name: &str, query: &str) -> Vec<(String, bool)> {
     let mut flags = vec![false; name.chars().count()];
     let chars: Vec<char> = name.chars().collect();
-    let terms: Vec<String> = query
+    let normalized = crate::input::normalize_search_text(query);
+    let terms: Vec<String> = normalized
         .split(|c: char| c.is_whitespace() || c == '|' || c == '"')
         .filter(|w| !w.starts_with('!') && !w.contains(':'))
         .flat_map(|w| w.split(['*', '?']))

@@ -28,6 +28,7 @@ pub unsafe fn round(dc: HDC, r: RECT, fill: u32, line: u32, radius: i32) {
     DeleteObject(pen as _);
 }
 pub unsafe fn button(item: &DRAWITEMSTRUCT, primary: bool, font: HFONT) {
+    let primary = primary && item.itemState & ODS_DISABLED == 0;
     let mut bg = if primary { ACCENT } else { 0xFFFFFF };
     if item.itemState & ODS_SELECTED != 0 {
         bg = if primary { rgb(19, 65, 55) } else { SELECTED };
@@ -38,7 +39,7 @@ pub unsafe fn button(item: &DRAWITEMSTRUCT, primary: bool, font: HFONT) {
         item.rcItem,
         bg,
         if primary { ACCENT } else { BORDER },
-        12,
+        crate::dpi::px(item.hwndItem, 12),
     );
     SetBkMode(dc, TRANSPARENT as i32);
     SetTextColor(
@@ -64,7 +65,11 @@ pub unsafe fn button(item: &DRAWITEMSTRUCT, primary: bool, font: HFONT) {
         DT_SINGLELINE | DT_CENTER | DT_VCENTER | DT_NOPREFIX,
     );
     if item.itemState & ODS_FOCUS != 0 {
-        InflateRect(&mut r, -4, -4);
+        InflateRect(
+            &mut r,
+            -crate::dpi::px(item.hwndItem, 4),
+            -crate::dpi::px(item.hwndItem, 4),
+        );
         DrawFocusRect(dc, &r);
     }
     SelectObject(dc, old);
@@ -87,6 +92,13 @@ pub unsafe fn font(size: i32, weight: i32) -> HFONT {
         wide("Microsoft YaHei UI").as_ptr(),
     )
 }
+pub unsafe fn font_for(h: HWND, size: i32, weight: i32) -> HFONT {
+    font(crate::dpi::px(h, size), weight)
+}
+pub unsafe fn font_at(size: i32, weight: i32, dpi: u32) -> HFONT {
+    font(crate::dpi::scale(size, dpi), weight)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

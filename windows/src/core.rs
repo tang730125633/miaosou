@@ -36,7 +36,7 @@ impl Entry {
         Some(Self {
             roman,
             initials,
-            lower: path.to_lowercase(),
+            lower: path_key(Path::new(&path)),
             path,
             name,
             modified,
@@ -45,6 +45,9 @@ impl Entry {
     }
 }
 pub fn direct_path(input: &str) -> Option<PathBuf> {
+    parse_literal_path(&crate::input::normalize_search_text(input))
+}
+pub(crate) fn parse_literal_path(input: &str) -> Option<PathBuf> {
     let mut s = input.trim().trim_matches(['"', '\'']).to_string();
     if s.to_lowercase().starts_with("file://") {
         s = s[7..].to_string();
@@ -170,10 +173,8 @@ pub fn search(
             },
         });
     }
-    let q = text
+    let q = crate::input::normalize_search_text(text)
         .to_lowercase()
-        .replace(['。', '．'], ".")
-        .replace('，', ",")
         .replace('/', "\\");
     let mut groups = vec![Vec::<String>::new()];
     let mut word = String::new();
@@ -320,44 +321,92 @@ pub fn excluded(p: &Path) -> bool {
 pub fn scan(roots: &[PathBuf], progress: impl FnMut(usize)) -> (Vec<Entry>, usize) {
     scan_with_exclusions(roots, &[], progress)
 }
-pub fn path_excluded(path: &Path, exclusions: &[PathBuf]) -> bool {
-    exclusions.iter().any(|root| {
-        let p = path.to_string_lossy().to_lowercase();
-        let r = root
-            .to_string_lossy()
-            .trim_end_matches(['\\', '/'])
-            .to_lowercase();
+/// Compare Windows paths independently of slash style and extended-length spelling.
+pub fn path_key(path: &Path) -> String {
+    let s = path.to_string_lossy().replace('/', "\\").to_lowercase();
+    if let Some(rest) = s.strip_prefix(r"\\?\unc\") {
+        format!(r"\\{rest}")
+    } else if s.starts_with(r"\\?\")
+        && s.as_bytes().get(4).is_some_and(u8::is_ascii_alphabetic)
+        && s.as_bytes().get(5) == Some(&b':')
+    {
+        s[4..].to_string()
+    } else {
+        s
+    }
+}
+pub fn path_excluded(path: &Path, roots: &[PathBuf]) -> bool {
+    let p = path_key(path);
+    roots.iter().any(|r| {
+        let r = path_key(r).trim_end_matches('\\').to_string();
         p == r || p.starts_with(&(r + "\\"))
     })
+}
+#[derive(Debug, Default)]
+pub struct ScanReport {
+    pub rows: Vec<Entry>,
+    pub skipped: usize,
+    pub issues: Vec<String>,
+    pub cancelled: bool,
 }
 pub fn scan_with_exclusions(
     roots: &[PathBuf],
     exclusions: &[PathBuf],
-    mut progress: impl FnMut(usize),
+    progress: impl FnMut(usize),
 ) -> (Vec<Entry>, usize) {
-    let mut rows = Vec::new();
+    let r = scan_detailed(
+        roots,
+        exclusions,
+        &std::sync::atomic::AtomicBool::new(false),
+        progress,
+    );
+    (r.rows, r.skipped)
+}
+pub fn scan_detailed(
+    roots: &[PathBuf],
+    exclusions: &[PathBuf],
+    stop: &std::sync::atomic::AtomicBool,
+    mut progress: impl FnMut(usize),
+) -> ScanReport {
+    use std::sync::atomic::Ordering;
+    let mut result = ScanReport::default();
     let mut seen = HashSet::new();
     let mut stack = roots.to_vec();
-    let mut skipped = 0;
+    fn issue(r: &mut ScanReport, p: &Path, why: String) {
+        r.skipped += 1;
+        if r.issues.len() < 100 {
+            r.issues.push(format!("{}：{}", p.display(), why));
+        }
+    }
     while let Some(p) = stack.pop() {
+        if stop.load(Ordering::Relaxed) {
+            result.cancelled = true;
+            return result;
+        }
         if path_excluded(&p, exclusions) {
             continue;
         }
-        let key = p.to_string_lossy().to_lowercase();
-        if !seen.insert(key) {
+        if !seen.insert(path_key(&p)) {
             continue;
         }
         let entries = match fs::read_dir(&p) {
             Ok(x) => x,
-            Err(_) => {
-                skipped += 1;
+            Err(e) => {
+                issue(&mut result, &p, e.to_string());
                 continue;
             }
         };
         for item in entries {
-            let Ok(item) = item else {
-                skipped += 1;
-                continue;
+            if stop.load(Ordering::Relaxed) {
+                result.cancelled = true;
+                return result;
+            }
+            let item = match item {
+                Ok(x) => x,
+                Err(e) => {
+                    issue(&mut result, &p, e.to_string());
+                    continue;
+                }
             };
             let path = item.path();
             if path_excluded(&path, exclusions)
@@ -369,27 +418,36 @@ pub fn scan_with_exclusions(
             {
                 continue;
             }
-            let Ok(m) = item.metadata() else {
-                skipped += 1;
-                continue;
+            let m = match item.metadata() {
+                Ok(m) => m,
+                Err(e) => {
+                    issue(&mut result, &path, e.to_string());
+                    continue;
+                }
             };
             use std::os::windows::fs::MetadataExt;
             if m.file_attributes() & 0x400 != 0 {
-                skipped += 1;
+                issue(&mut result, &path, "目录链接或重解析点，按策略跳过".into());
                 continue;
             }
             if m.is_dir() {
                 stack.push(path.clone());
             }
             if let Some(e) = Entry::read(&path) {
-                rows.push(e);
+                result.rows.push(e);
+            } else {
+                issue(
+                    &mut result,
+                    &path,
+                    "文件在扫描中变化或无法读取元数据".into(),
+                );
             }
-            if rows.len() % 5000 == 0 {
-                progress(rows.len());
+            if result.rows.len() % 5000 == 0 {
+                progress(result.rows.len());
             }
         }
     }
-    (rows, skipped)
+    result
 }
 pub fn config_dir() -> PathBuf {
     if let Some(p) = std::env::var_os("ZEL_FIND_DATA_DIR") {

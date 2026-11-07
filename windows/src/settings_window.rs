@@ -1,4 +1,4 @@
-use crate::theme;
+use crate::{dpi, theme};
 use std::{path::PathBuf, ptr::null_mut};
 use windows_sys::Win32::{
     Foundation::*,
@@ -8,9 +8,18 @@ use windows_sys::Win32::{
 };
 use zel_find::{
     core::{config_dir, direct_path, roots},
+    hotkey::{self, Hotkey},
     platform, settings,
 };
 pub const SAVED: u32 = WM_APP + 42;
+pub const HOTKEY_APPLY: u32 = WM_APP + 43;
+const MODIFIERS: [u32; 6] = [3, 6, 5, 7, 2, 1];
+fn keys() -> Vec<u32> {
+    std::iter::once(32)
+        .chain(65..=90)
+        .chain(112..=123)
+        .collect()
+}
 struct State {
     owner: HWND,
     edit: HWND,
@@ -101,10 +110,28 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESU
     }
     let s = &mut *ptr;
     match msg {
+        WM_DPICHANGED => {
+            let d = (w & 0xffff) as u32;
+            let old = [s.font, s.title_font];
+            s.font = theme::font_at(20, 400, d);
+            s.title_font = theme::font_at(28, 600, d);
+            for id in [
+                401, 402, 403, 404, 405, 406, 407, 408, 409, 410, 411, 419, 420, 421, 422, 423, 424,
+            ] {
+                SendMessageW(GetDlgItem(h, id), WM_SETFONT, s.font as usize, 1);
+            }
+            SendMessageW(GetDlgItem(h, 400), WM_SETFONT, s.title_font as usize, 1);
+            for f in old {
+                DeleteObject(f as _);
+            }
+            dpi::accept_rect(h, l);
+            SendMessageW(h, WM_SIZE, 0, 0);
+            0
+        }
         WM_GETMINMAXINFO => {
             let i = &mut *(l as *mut MINMAXINFO);
-            i.ptMinTrackSize.x = 780;
-            i.ptMinTrackSize.y = 580;
+            i.ptMinTrackSize.x = dpi::px(h, 780);
+            i.ptMinTrackSize.y = dpi::px(h, 650);
             0
         }
         WM_ERASEBKGND => {
@@ -135,7 +162,7 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESU
         WM_SIZE => {
             let mut r: RECT = std::mem::zeroed();
             GetClientRect(h, &mut r);
-            let (width, height) = (r.right, r.bottom);
+            let (width, height) = dpi::client(h);
             for (id, x, y, ww, hh) in [
                 (400, 24, 20, width - 48, 36),
                 (401, 24, 72, 150, 38),
@@ -143,20 +170,41 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESU
                 (411, 24, 124, width - 48, 24),
                 (403, 24, 156, width - 192, 38),
                 (405, width - 156, 154, 132, 42),
-                (404, 24, 212, width - 48, height - 364),
-                (407, 24, height - 142, width - 48, 42),
-                (410, 24, height - 90, 220, 32),
+                (404, 24, 212, width - 48, height - 500),
+                (407, 24, height - 278, width - 48, 42),
+                (410, 24, height - 230, 260, 32),
+                (419, 24, height - 190, 500, 26),
+                (420, 24, height - 156, 180, 250),
+                (421, 216, height - 156, 110, 250),
+                (422, 340, height - 158, 150, 38),
+                (423, 504, height - 158, 130, 38),
+                (424, 24, height - 110, width - 48, 50),
                 (406, 24, height - 48, 150, 36),
                 (409, width - 272, height - 48, 112, 36),
                 (408, width - 148, height - 48, 124, 36),
             ] {
-                MoveWindow(GetDlgItem(h, id), x, y, ww, hh, 1);
+                dpi::move_window(GetDlgItem(h, id), x, y, ww, hh, 1);
             }
             0
         }
         WM_COMMAND => {
             let id = w & 0xffff;
             match id {
+                422 => {
+                    let m = SendMessageW(GetDlgItem(h, 420), CB_GETCURSEL, 0, 0) as usize;
+                    let k = SendMessageW(GetDlgItem(h, 421), CB_GETCURSEL, 0, 0) as usize;
+                    if let (Some(m), Some(k)) = (MODIFIERS.get(m), keys().get(k)) {
+                        apply_hotkey(
+                            h,
+                            s.owner,
+                            Hotkey {
+                                modifiers: *m,
+                                key: *k,
+                            },
+                        );
+                    }
+                }
+                423 => apply_hotkey(h, s.owner, Hotkey::default()),
                 401 | 402 => {
                     s.exclude = id == 402;
                     list(s);
@@ -289,7 +337,7 @@ pub unsafe fn create(owner: HWND, visible: bool) -> HWND {
         CW_USEDEFAULT,
         CW_USEDEFAULT,
         900,
-        680,
+        830,
         owner,
         null_mut(),
         instance,
@@ -299,8 +347,8 @@ pub unsafe fn create(owner: HWND, visible: bool) -> HWND {
         DeleteObject(bg as _);
         return h;
     }
-    let font = theme::font(20, 400);
-    let title_font = theme::font(28, 600);
+    let font = theme::font_for(h, 20, 400);
+    let title_font = theme::font_for(h, 28, 600);
     child(h, "STATIC", "设置搜索范围", 0, 400, title_font);
     for (id, t) in [
         (401, "搜索目录"),
@@ -354,6 +402,83 @@ pub unsafe fn create(owner: HWND, visible: bool) -> HWND {
         } as usize,
         0,
     );
+    child(h, "STATIC", "唤出快捷键（应用后立即生效）", 0, 419, font);
+    let modifiers = child(
+        h,
+        "COMBOBOX",
+        "",
+        WS_TABSTOP | CBS_DROPDOWNLIST as u32,
+        420,
+        font,
+    );
+    for name in [
+        "Ctrl + Alt",
+        "Ctrl + Shift",
+        "Alt + Shift",
+        "Ctrl + Alt + Shift",
+        "Ctrl",
+        "Alt",
+    ] {
+        SendMessageW(modifiers, CB_ADDSTRING, 0, wide(name).as_ptr() as isize);
+    }
+    let key_control = child(
+        h,
+        "COMBOBOX",
+        "",
+        WS_TABSTOP | CBS_DROPDOWNLIST as u32,
+        421,
+        font,
+    );
+    for key in keys() {
+        let label = Hotkey { modifiers: 0, key }.label();
+        SendMessageW(key_control, CB_ADDSTRING, 0, wide(&label).as_ptr() as isize);
+    }
+    child(
+        h,
+        "BUTTON",
+        "应用快捷键",
+        WS_TABSTOP | BS_OWNERDRAW as u32,
+        422,
+        font,
+    );
+    child(
+        h,
+        "BUTTON",
+        "恢复默认",
+        WS_TABSTOP | BS_OWNERDRAW as u32,
+        423,
+        font,
+    );
+    let configured = hotkey::load(&config_dir());
+    SendMessageW(
+        modifiers,
+        CB_SETCURSEL,
+        MODIFIERS
+            .iter()
+            .position(|m| *m == configured.modifiers)
+            .unwrap_or(0),
+        0,
+    );
+    SendMessageW(
+        key_control,
+        CB_SETCURSEL,
+        keys()
+            .iter()
+            .position(|k| *k == configured.key)
+            .unwrap_or(0),
+        0,
+    );
+    child(
+        h,
+        "STATIC",
+        &format!(
+            "当前配置：{}。冲突时会保留原快捷键，可随时用托盘打开。",
+            configured.label()
+        ),
+        0,
+        424,
+        font,
+    );
     let s = Box::new(State {
         owner,
         edit,
@@ -369,9 +494,42 @@ pub unsafe fn create(owner: HWND, visible: bool) -> HWND {
     });
     SetWindowLongPtrW(h, GWLP_USERDATA, Box::into_raw(s) as isize);
     list(&*(GetWindowLongPtrW(h, GWLP_USERDATA) as *const State));
+    dpi::initial(h, 900, 830);
     SendMessageW(h, WM_SIZE, 0, 0);
     if visible {
         ShowWindow(h, SW_SHOW);
     }
     h
+}
+
+unsafe fn apply_hotkey(window: HWND, owner: HWND, key: Hotkey) {
+    if SendMessageW(
+        owner,
+        HOTKEY_APPLY,
+        key.modifiers as usize,
+        key.key as isize,
+    ) != 0
+    {
+        SendMessageW(
+            GetDlgItem(window, 420),
+            CB_SETCURSEL,
+            MODIFIERS
+                .iter()
+                .position(|m| *m == key.modifiers)
+                .unwrap_or(0),
+            0,
+        );
+        SendMessageW(
+            GetDlgItem(window, 421),
+            CB_SETCURSEL,
+            keys().iter().position(|k| *k == key.key).unwrap_or(0),
+            0,
+        );
+        label(
+            GetDlgItem(window, 424),
+            &format!("已应用并保存：{}", key.label()),
+        );
+    } else {
+        label(GetDlgItem(window,424),"注册或保存失败，原快捷键没有改变。可能被其他软件占用，请换一个组合；详情见主窗口“诊断”。");
+    }
 }

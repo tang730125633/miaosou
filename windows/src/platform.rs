@@ -11,6 +11,11 @@ pub const TRAY_MESSAGE: u32 = WM_APP + 18;
 /// # Safety
 /// hwnd must be a live window owned by the calling UI thread.
 pub unsafe fn tray(hwnd: HWND, op: u32) -> bool {
+    tray_named(hwnd, op, "Zel Find")
+}
+/// # Safety
+/// hwnd must be a live window owned by the calling UI thread.
+pub unsafe fn tray_named(hwnd: HWND, op: u32, title: &str) -> bool {
     let mut n: NOTIFYICONDATAW = std::mem::zeroed();
     n.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
     n.hWnd = hwnd;
@@ -18,7 +23,8 @@ pub unsafe fn tray(hwnd: HWND, op: u32) -> bool {
     n.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
     n.uCallbackMessage = TRAY_MESSAGE;
     n.hIcon = app_icon(16);
-    let tip = wide("Zel Find · Ctrl+Alt+空格唤出");
+    let mut tip: Vec<u16> = title.encode_utf16().take(126).collect();
+    tip.push(0);
     n.szTip[..tip.len()].copy_from_slice(&tip);
     Shell_NotifyIconW(op, &n) != 0
 }

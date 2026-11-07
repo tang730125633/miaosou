@@ -14,6 +14,10 @@ unsafe fn capture(h: HWND, path: &Path) -> Result<(), String> {
     SendMessageW(h, WM_PRINTCLIENT, dc as usize, PRF_CLIENT as isize);
     let mut child = GetWindow(h, GW_CHILD);
     while !child.is_null() {
+        if GetWindowLongPtrW(child, GWL_STYLE) & WS_VISIBLE as isize == 0 {
+            child = GetWindow(child, GW_HWNDNEXT);
+            continue;
+        }
         let mut rect: RECT = std::mem::zeroed();
         GetWindowRect(child, &mut rect);
         let mut origin = POINT {
@@ -34,7 +38,7 @@ unsafe fn capture(h: HWND, path: &Path) -> Result<(), String> {
         child = GetWindow(child, GW_HWNDNEXT);
     }
     // Hidden native edit/combo controls omit text in WM_PRINT; draw their actual stored text at their actual bounds.
-    for id in [1, 3, 4, 7, 403] {
+    for id in [1, 3, 4, 7, 403, 420, 421] {
         let child = GetDlgItem(h, id);
         if child.is_null() {
             continue;
@@ -57,7 +61,7 @@ unsafe fn capture(h: HWND, path: &Path) -> Result<(), String> {
             right: b.x,
             bottom: b.y,
         };
-        let value = if [3, 4, 7].contains(&id) {
+        let value = if [3, 4, 7, 420, 421].contains(&id) {
             let i = SendMessageW(child, CB_GETCURSEL, 0, 0);
             let mut b = vec![0u16; 128];
             SendMessageW(child, CB_GETLBTEXT, i as usize, b.as_mut_ptr() as isize);
@@ -126,9 +130,25 @@ unsafe fn app_bg() -> HBRUSH {
 pub unsafe fn render(h: HWND) -> Result<(), String> {
     let out = std::env::current_dir()
         .map_err(|e| e.to_string())?
-        .join("design-preview");
+        .join("design-preview")
+        .join(format!("dpi-{}", dpi::get(h)));
     std::fs::create_dir_all(&out).map_err(|e| e.to_string())?;
     let a = app(h);
+    label(a.edit, "《方案》。md");
+    SendMessageW(h, COMPOSITION_MESSAGE, 1, 0);
+    SendMessageW(h, WM_TIMER, 2, 0);
+    assert_eq!(
+        text(a.edit),
+        "《方案》。md",
+        "do not rewrite active IME composition"
+    );
+    SendMessageW(h, COMPOSITION_MESSAGE, 0, 0);
+    SendMessageW(a.edit, EM_SETSEL, 8, 8);
+    SendMessageW(h, WM_TIMER, 2, 0);
+    assert_eq!(text(a.edit), "方案.md", "committed input must normalize");
+    let mut caret = 0u32;
+    SendMessageW(a.edit, EM_GETSEL, &mut caret as *mut u32 as usize, 0);
+    assert_eq!(caret, 5);
     label(a.edit, "方案");
     a.rows = [
         (
@@ -175,7 +195,52 @@ pub unsafe fn render(h: HWND) -> Result<(), String> {
         a.status,
         "离线界面预览 · 示例结果 3 项 · Enter 打开 / 空格预览",
     );
+    let requested = dpi::get(h);
+    let search_before = text(a.edit);
+    SendMessageW(a.edit, EM_SETSEL, 1, 1);
+    for next in [96u32, 144, 120, 192, requested] {
+        dpi::set_preview(next);
+        dpi::initial(h, 1060, 820);
+        let mut rect: RECT = std::mem::zeroed();
+        GetWindowRect(h, &mut rect);
+        SendMessageW(
+            h,
+            WM_DPICHANGED,
+            (next | (next << 16)) as usize,
+            &rect as *const RECT as isize,
+        );
+        let mut font: LOGFONTW = std::mem::zeroed();
+        assert_ne!(
+            GetObjectW(
+                app(h).font as _,
+                std::mem::size_of::<LOGFONTW>() as i32,
+                &mut font as *mut LOGFONTW as _
+            ),
+            0
+        );
+        assert_eq!(font.lfHeight, -dpi::scale(20, next));
+        assert_eq!(
+            SendMessageW(app(h).list, LB_GETITEMHEIGHT, 0, 0),
+            dpi::scale(68, next) as isize
+        );
+        assert_eq!(text(app(h).edit), search_before);
+        let mut caret = 0u32;
+        SendMessageW(app(h).edit, EM_GETSEL, &mut caret as *mut u32 as usize, 0);
+        assert_eq!(caret, 1, "DPI change must preserve caret");
+    }
     capture(h, &out.join("main.png"))?;
+    SendMessageW(a.kind, CB_SETCURSEL, 2, 0);
+    SendMessageW(a.list, LB_RESETCONTENT, 0, 0);
+    a.rows.clear();
+    for id in [10, 11, 12, 13, 16] {
+        EnableWindow(GetDlgItem(h, id), 0);
+    }
+    label(
+        a.detail,
+        "当前类型筛选隐藏了 3 项匹配，点击“清除筛选”查看。",
+    );
+    ShowWindow(GetDlgItem(h, 19), SW_SHOW);
+    capture(h, &out.join("filtered-empty.png"))?;
     let settings = settings_window::create(h, false);
     if settings.is_null() {
         return Err("settings window not created".into());
@@ -191,6 +256,6 @@ pub unsafe fn render(h: HWND) -> Result<(), String> {
     assert_eq!(text(GetDlgItem(h, 14)), "设置范围");
     capture(settings, &out.join("settings.png"))?;
     DestroyWindow(settings);
-    std::fs::write(out.join("verification.txt"),"PASS: two independent windows and edit controls; settings input leaves main search text unchanged; offscreen layout rendering with native control text reconstruction, no visible window, no tray or hotkey registration. Samples are illustrative, not live search results.").map_err(|e|e.to_string())?;
+    std::fs::write(out.join("verification.txt"),"PASS: simulated DPI changes preserve font size, row height and search text; punctuation normalization and IME-composition guard on hidden controls; two independent windows and edit controls; settings input leaves main search text unchanged; offscreen layout rendering with native control text reconstruction, no visible window, no tray or hotkey registration. Samples are illustrative, not live search results.").map_err(|e|e.to_string())?;
     Ok(())
 }

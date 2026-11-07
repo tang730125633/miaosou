@@ -59,6 +59,12 @@ fn main() {
         Ok(result) => {
             let total = result.total;
             let entries = result.entries;
+            let hint = zel_find::diagnostics::explain(
+                &term, &entries, &scope, &excluded, false, kind, days,
+            );
+            if !hint.message.is_empty() {
+                eprintln!("说明：{}", hint.message);
+            }
             for e in entries {
                 println!("{}\t{}", if e.dir { "DIR" } else { "FILE" }, e.path);
             }

@@ -1,5 +1,9 @@
 pub mod core;
+pub mod diagnostics;
 pub mod engine;
+pub mod hotkey;
+pub mod hotkey_windows;
+pub mod input;
 pub mod platform;
 pub mod presentation;
 pub mod preview;

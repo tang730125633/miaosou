@@ -1,11 +1,12 @@
 #![windows_subsystem = "windows"]
 mod design_preview;
+mod dpi;
 mod preview_window;
 mod settings_window;
 mod theme;
 use std::collections::HashMap;
 use std::sync::{
-    atomic::{AtomicU64, Ordering},
+    atomic::{AtomicBool, AtomicU64, Ordering},
     Arc,
 };
 use std::{
@@ -22,7 +23,13 @@ use windows_sys::Win32::{
     UI::{Shell::*, WindowsAndMessaging::*},
 };
 use zel_find::core::*;
-use zel_find::engine::{engine_controlled, Event, Work};
+use zel_find::engine::{engine_managed, Control, Event, IndexStatus, Work};
+use zel_find::{
+    diagnostics::SearchHint,
+    hotkey::{self, Hotkey, HotkeyState, Registration},
+    hotkey_windows::WindowsRegistration,
+    settings,
+};
 use zel_find::{platform, presentation};
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(Some(0)).collect()
@@ -50,7 +57,14 @@ struct App {
     path_font: HFONT,
     bg: HBRUSH,
     settings: HWND,
-    hotkey: bool,
+    shortcut: HotkeyState,
+    hotkey_warning: String,
+    engine_stop: Arc<AtomicBool>,
+    engine_join: Option<std::thread::JoinHandle<()>>,
+    index_info: IndexStatus,
+    hint: SearchHint,
+    query_stats: String,
+    composing: bool,
 }
 unsafe fn text(hwnd: HWND) -> String {
     let n = GetWindowTextLengthW(hwnd);
@@ -123,7 +137,7 @@ unsafe fn action(a: &App, locate: bool) {
             label(a.detail, "文件已移动或删除，请刷新后重试");
             return;
         }
-        if locate {
+        let result = if locate {
             ShellExecuteW(
                 null_mut(),
                 wide("open").as_ptr(),
@@ -131,7 +145,7 @@ unsafe fn action(a: &App, locate: bool) {
                 wide(&format!("/select,\"{}\"", e.path)).as_ptr(),
                 null_mut(),
                 SW_SHOWNORMAL,
-            );
+            )
         } else {
             ShellExecuteW(
                 null_mut(),
@@ -140,6 +154,15 @@ unsafe fn action(a: &App, locate: bool) {
                 null_mut(),
                 null_mut(),
                 SW_SHOWNORMAL,
+            )
+        };
+        if result as usize <= 32 {
+            label(
+                a.detail,
+                &format!(
+                    "系统未能打开该项目（错误 {}）。可以复制完整路径，使用支持此路径的程序打开。",
+                    result as usize
+                ),
             );
         }
     }
@@ -153,10 +176,23 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
     }
     let a = app(hwnd);
     if msg == RegisterWindowMessageW(wide("TaskbarCreated").as_ptr()) {
-        a.tray_ok = platform::tray(hwnd, NIM_ADD);
+        a.tray_ok = platform::tray_named(hwnd, NIM_ADD, &tray_title(a));
         return 0;
     }
     match msg {
+        WM_DPICHANGED => {
+            apply_dpi(hwnd, a, (w & 0xffff) as u32);
+            dpi::accept_rect(hwnd, l);
+            SendMessageW(hwnd, WM_SIZE, 0, 0);
+            0
+        }
+        COMPOSITION_MESSAGE => {
+            a.composing = w != 0;
+            if !a.composing {
+                SetTimer(hwnd, 2, 35, None);
+            }
+            0
+        }
         platform::TRAY_MESSAGE => {
             if l as u32 == WM_LBUTTONUP || l as u32 == WM_LBUTTONDBLCLK {
                 PostMessageW(hwnd, WM_HOTKEY, 0, 0);
@@ -187,8 +223,8 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
         }
         WM_GETMINMAXINFO => {
             let info = &mut *(l as *mut MINMAXINFO);
-            info.ptMinTrackSize.x = 950;
-            info.ptMinTrackSize.y = 680;
+            info.ptMinTrackSize.x = dpi::px(hwnd, 780);
+            info.ptMinTrackSize.y = dpi::px(hwnd, 640);
             0
         }
 
@@ -212,9 +248,9 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
                     .map(|e| (e.name.clone(), e.path.clone()))
                     .unwrap_or_default();
                 let mut r = item.rcItem;
-                r.left += 12;
-                r.top += 7;
-                r.bottom = r.top + 25;
+                r.left += dpi::px(hwnd, 12);
+                r.top += dpi::px(hwnd, 7);
+                r.bottom = r.top + dpi::px(hwnd, 25);
                 {
                     if let Some(e) = a.rows.get(i) {
                         let key = if e.dir {
@@ -230,15 +266,15 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
                             DrawIconEx(
                                 item.hDC,
                                 r.left,
-                                item.rcItem.top + 15,
+                                item.rcItem.top + dpi::px(hwnd, 15),
                                 *icon,
-                                32,
-                                32,
+                                dpi::px(hwnd, 32),
+                                dpi::px(hwnd, 32),
                                 0,
                                 null_mut(),
                                 DI_NORMAL,
                             );
-                            r.left += 42;
+                            r.left += dpi::px(hwnd, 42);
                         }
                     }
                 }
@@ -255,8 +291,8 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
                     x += size.cx;
                 }
                 RestoreDC(item.hDC, saved);
-                r.top += 25;
-                r.bottom = item.rcItem.bottom - 4;
+                r.top += dpi::px(hwnd, 25);
+                r.bottom = item.rcItem.bottom - dpi::px(hwnd, 4);
                 SelectObject(item.hDC, a.path_font as _);
                 SetTextColor(item.hDC, theme::MUTED);
                 DrawTextW(
@@ -270,19 +306,68 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
             1
         }
         settings_window::SAVED => {
+            a.engine_stop.store(true, Ordering::Relaxed);
             let _ = a.tx.send(Work::Stop);
+            if let Some(old) = a.engine_join.take() {
+                std::thread::spawn(move || {
+                    let _ = old.join();
+                });
+            }
             let (tx, rx) = mpsc::channel();
             let (ev, events) = mpsc::channel();
             let roots = roots();
             let t = tx.clone();
             let latest = a.latest.clone();
-            std::thread::spawn(move || engine_controlled(roots, t, rx, ev, config_dir(), latest));
+            let stop = Arc::new(AtomicBool::new(false));
+            a.engine_stop = stop.clone();
+            a.engine_join = Some(std::thread::spawn(move || {
+                engine_managed(
+                    roots,
+                    t,
+                    rx,
+                    ev,
+                    config_dir(),
+                    Control {
+                        latest,
+                        stop,
+                        ..Default::default()
+                    },
+                )
+            }));
             a.tx = tx;
             a.rx = events;
             a.scan_status = "正在按新范围扫描".into();
             label(a.detail, "设置已应用；可以继续在这里搜索文件。");
             search(a);
             0
+        }
+        settings_window::HOTKEY_APPLY => {
+            let next = Hotkey {
+                modifiers: w as u32,
+                key: l as u32,
+            };
+            let mut backend = WindowsRegistration(hwnd);
+            match a
+                .shortcut
+                .change(next, &mut backend, |k| hotkey::save(&config_dir(), k))
+            {
+                Ok(()) => {
+                    a.hotkey_warning.clear();
+                    platform::tray_named(hwnd, NIM_MODIFY, &tray_title(a));
+                    update_status(a);
+                    1
+                }
+                Err(e) => {
+                    a.hotkey_warning = if a.shortcut.active.is_some() {
+                        format!("{e} 原快捷键仍可用。")
+                    } else {
+                        format!("{e} 请用托盘打开。")
+                    };
+                    label(a.detail, &a.hotkey_warning);
+                    update_status(a);
+                    0
+                }
+            }
         }
         WM_ERASEBKGND => {
             let mut r: RECT = std::mem::zeroed();
@@ -302,26 +387,26 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
             theme::round(
                 dc,
                 RECT {
-                    left: 22,
-                    top: 112,
-                    right: r.right - 22,
-                    bottom: 164,
+                    left: dpi::px(hwnd, 22),
+                    top: dpi::px(hwnd, 112),
+                    right: r.right - dpi::px(hwnd, 22),
+                    bottom: dpi::px(hwnd, 164),
                 },
                 0xFFFFFF,
                 theme::BORDER,
-                14,
+                dpi::px(hwnd, 14),
             );
             theme::round(
                 dc,
                 RECT {
-                    left: 22,
-                    top: 246,
-                    right: r.right - 22,
-                    bottom: r.bottom - 174,
+                    left: dpi::px(hwnd, 22),
+                    top: dpi::px(hwnd, 246),
+                    right: r.right - dpi::px(hwnd, 22),
+                    bottom: r.bottom - dpi::px(hwnd, 222),
                 },
                 0xFFFFFF,
                 theme::BORDER,
-                14,
+                dpi::px(hwnd, 14),
             );
             if msg == WM_PAINT {
                 EndPaint(hwnd, &ps);
@@ -349,19 +434,18 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
         WM_SIZE => {
             let mut r: RECT = std::mem::zeroed();
             GetClientRect(hwnd, &mut r);
-            let width = r.right;
-            let height = r.bottom;
-            MoveWindow(GetDlgItem(hwnd, 20), 28, 20, width - 240, 38, 1);
-            MoveWindow(GetDlgItem(hwnd, 21), 28, 62, width - 60, 25, 1);
-            MoveWindow(GetDlgItem(hwnd, 22), 28, 90, 200, 22, 1);
-            MoveWindow(GetDlgItem(hwnd, 14), width - 160, 24, 132, 40, 1);
-            MoveWindow(a.edit, 36, 120, width - 72, 36, 1);
-            MoveWindow(a.kind, 28, 180, 165, 300, 1);
-            MoveWindow(a.period, 207, 180, 165, 300, 1);
-            MoveWindow(a.sort, 386, 180, 165, 300, 1);
-            MoveWindow(GetDlgItem(hwnd, 23), 28, 220, 200, 22, 1);
-            MoveWindow(a.list, 28, 252, width - 56, (height - 432).max(80), 1);
-            MoveWindow(a.detail, 28, height - 164, width - 56, 52, 1);
+            let (width, height) = dpi::client(hwnd);
+            dpi::move_window(GetDlgItem(hwnd, 20), 28, 20, width - 240, 38, 1);
+            dpi::move_window(GetDlgItem(hwnd, 21), 28, 62, width - 60, 25, 1);
+            dpi::move_window(GetDlgItem(hwnd, 22), 28, 90, 200, 22, 1);
+            dpi::move_window(GetDlgItem(hwnd, 14), width - 160, 24, 132, 40, 1);
+            dpi::move_window(a.edit, 36, 120, width - 72, 36, 1);
+            dpi::move_window(a.kind, 28, 180, 165, 300, 1);
+            dpi::move_window(a.period, 207, 180, 165, 300, 1);
+            dpi::move_window(a.sort, 386, 180, 165, 300, 1);
+            dpi::move_window(GetDlgItem(hwnd, 23), 28, 220, 200, 22, 1);
+            dpi::move_window(a.list, 28, 252, width - 56, (height - 480).max(80), 1);
+            dpi::move_window(a.detail, 28, height - 212, width - 56, 44, 1);
             for (id, x, ww) in [
                 (10, 28, 120),
                 (16, 160, 120),
@@ -369,10 +453,13 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
                 (12, 444, 120),
                 (13, 576, 140),
             ] {
-                MoveWindow(GetDlgItem(hwnd, id), x, height - 98, ww, 42, 1);
+                dpi::move_window(GetDlgItem(hwnd, id), x, height - 98, ww, 42, 1);
             }
-            MoveWindow(GetDlgItem(hwnd, 15), width - 146, height - 98, 118, 42, 1);
-            MoveWindow(a.status, 28, height - 42, width - 56, 30, 1);
+            dpi::move_window(GetDlgItem(hwnd, 15), width - 146, 180, 118, 34, 1);
+            dpi::move_window(GetDlgItem(hwnd, 19), 28, height - 156, 130, 34, 1);
+            dpi::move_window(GetDlgItem(hwnd, 24), 170, height - 156, 180, 34, 1);
+            dpi::move_window(GetDlgItem(hwnd, 25), width - 160, height - 156, 132, 34, 1);
+            dpi::move_window(a.status, 28, height - 42, width - 56, 30, 1);
             InvalidateRect(hwnd, null_mut(), 1);
             0
         }
@@ -380,6 +467,9 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
             let id = w & 0xffff;
             let event = (w >> 16) & 0xffff;
             if id == 1 && event == EN_CHANGE as usize {
+                a.hint = SearchHint::default();
+                ShowWindow(GetDlgItem(hwnd, 19), SW_HIDE);
+                ShowWindow(GetDlgItem(hwnd, 24), SW_HIDE);
                 a.latest.fetch_add(1, Ordering::Relaxed);
                 SetTimer(hwnd, 2, 35, None);
             }
@@ -395,6 +485,38 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
                 action(a, false);
             }
             match id {
+                19 => {
+                    SendMessageW(a.kind, CB_SETCURSEL, 0, 0);
+                    SendMessageW(a.period, CB_SETCURSEL, 0, 0);
+                    search(a);
+                }
+                24 => {
+                    if let Some(folder) = a.hint.add_folder.clone() {
+                        let mut r = roots();
+                        if !r.iter().any(|p| {
+                            p.to_string_lossy()
+                                .eq_ignore_ascii_case(&folder.to_string_lossy())
+                        }) {
+                            r.push(folder);
+                        }
+                        match settings::save_paths(&config_dir().join("folders.txt"), &r) {
+                            Ok(()) => {
+                                a.hint.add_folder = None;
+                                ShowWindow(GetDlgItem(hwnd, 24), SW_HIDE);
+                                PostMessageW(hwnd, settings_window::SAVED, 0, 0);
+                            }
+                            Err(e) => label(a.detail, &format!("加入范围失败：{e}")),
+                        }
+                    }
+                }
+                25 => {
+                    let mut detail = a.index_info.details();
+                    if !a.hotkey_warning.is_empty() {
+                        detail.push_str(&format!("\r\n\r\n{}", a.hotkey_warning));
+                    }
+                    let _ = preview_window::show_text(hwnd, "索引与快捷键诊断", detail);
+                }
+
                 100 => {
                     PostMessageW(hwnd, WM_HOTKEY, 0, 0);
                 }
@@ -446,11 +568,42 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
         }
         WM_TIMER => {
             if w == 2 {
+                if a.composing {
+                    return 0;
+                }
+                KillTimer(hwnd, 2);
+                normalize_edit(a.edit);
                 KillTimer(hwnd, 2);
                 search(a);
             } else {
                 while let Ok(e) = a.rx.try_recv() {
                     match e {
+                        Event::Status(info) => {
+                            a.scan_status = info.summary();
+                            a.index_info = info;
+                            update_status(a);
+                        }
+                        Event::Hint(id, hint) => {
+                            if id == a.latest.load(Ordering::Relaxed) {
+                                a.hint = hint;
+                                ShowWindow(
+                                    GetDlgItem(hwnd, 19),
+                                    if a.hint.clear_filters {
+                                        SW_SHOW
+                                    } else {
+                                        SW_HIDE
+                                    },
+                                );
+                                ShowWindow(
+                                    GetDlgItem(hwnd, 24),
+                                    if a.hint.add_folder.is_some() {
+                                        SW_SHOW
+                                    } else {
+                                        SW_HIDE
+                                    },
+                                );
+                            }
+                        }
                         Event::Progress(s) => {
                             a.scan_status = s;
                             label(a.status, &a.scan_status);
@@ -474,6 +627,9 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
                             }
                             let old = selected(a).map(|e| e.path.clone());
                             a.rows = rows;
+                            for id in [10, 11, 12, 13, 16] {
+                                EnableWindow(GetDlgItem(hwnd, id), i32::from(!a.rows.is_empty()));
+                            }
                             for e in &a.rows {
                                 let key = if e.dir {
                                     "<folder>".into()
@@ -523,6 +679,8 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
                                 a.detail,
                                 if !error.is_empty() {
                                     &error
+                                } else if !a.hint.message.is_empty() {
+                                    &a.hint.message
                                 } else if a.rows.is_empty() && a.scan_status.contains("扫描") {
                                     "索引尚在建立，请等待扫描完成；完整路径仍可直接查找。"
                                 } else if a.rows.is_empty() {
@@ -531,16 +689,12 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
                                     &a.rows[0].path
                                 },
                             );
-                            label(
-                                a.status,
-                                &format!(
-                                    "{} · 匹配 {} 项 / 显示 {} 项 · {:.1} ms",
-                                    a.scan_status,
-                                    total,
-                                    a.rows.len(),
-                                    ms
-                                ),
+                            a.query_stats = format!(
+                                "匹配 {total} 项 / 显示 {} 项 · {:.1} ms",
+                                a.rows.len(),
+                                ms
                             );
+                            update_status(a);
                         }
                     }
                 }
@@ -564,11 +718,14 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
         }
         WM_DESTROY => {
             let _ = a.tx.send(Work::Stop);
-            KillTimer(hwnd, 1);
-            if a.hotkey {
-                UnregisterHotKey(hwnd, 1);
+            if let Some(worker) = a.engine_join.take() {
+                let _ = worker.join();
             }
-            platform::tray(hwnd, NIM_DELETE);
+            KillTimer(hwnd, 1);
+            if a.shortcut.active.is_some() {
+                WindowsRegistration(hwnd).unregister(a.shortcut.active_id);
+            }
+            platform::tray_named(hwnd, NIM_DELETE, "Zel Find");
             for (_, icon) in a.icons.drain() {
                 if !icon.is_null() {
                     DestroyIcon(icon);
@@ -582,6 +739,97 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
             0
         }
         _ => DefWindowProcW(hwnd, msg, w, l),
+    }
+}
+fn tray_title(a: &App) -> String {
+    match a.shortcut.active {
+        Some(k) => format!("Zel Find · {} 唤出", k.label()),
+        None => "Zel Find · 快捷键不可用，单击托盘打开".into(),
+    }
+}
+unsafe fn update_status(a: &App) {
+    let subtitle = match a.shortcut.active {
+        Some(k) => format!("文件名、拼音、完整路径，一搜就到。   {} 唤出", k.label()),
+        None => "快捷键未注册：请从托盘打开，并在“设置范围”中修改组合键。".into(),
+    };
+    label(GetDlgItem(GetParent(a.edit), 21), &subtitle);
+    label(
+        a.status,
+        &format!(
+            "{}{}{}",
+            a.scan_status,
+            if a.query_stats.is_empty() {
+                String::new()
+            } else {
+                format!(" · {}", a.query_stats)
+            },
+            if a.shortcut.active.is_none() {
+                " · 快捷键冲突，详见诊断"
+            } else {
+                ""
+            }
+        ),
+    );
+}
+unsafe fn apply_dpi(h: HWND, a: &mut App, d: u32) {
+    let old = [a.font, a.path_font, a.title_font];
+    a.font = theme::font_at(20, 400, d);
+    a.path_font = theme::font_at(18, 400, d);
+    a.title_font = theme::font_at(32, 600, d);
+    for id in [1, 2, 3, 4, 7, 10, 11, 12, 13, 14, 15, 16, 19, 24, 25] {
+        SendMessageW(GetDlgItem(h, id), WM_SETFONT, a.font as usize, 1);
+    }
+    for id in [5, 6, 21, 22, 23] {
+        SendMessageW(GetDlgItem(h, id), WM_SETFONT, a.path_font as usize, 1);
+    }
+    SendMessageW(GetDlgItem(h, 20), WM_SETFONT, a.title_font as usize, 1);
+    SendMessageW(a.list, LB_SETITEMHEIGHT, 0, dpi::scale(68, d) as isize);
+    SendMessageW(
+        h,
+        WM_SETICON,
+        ICON_SMALL as usize,
+        platform::app_icon(dpi::scale(16, d)) as isize,
+    );
+    for font in old {
+        DeleteObject(font as _);
+    }
+}
+const COMPOSITION_MESSAGE: u32 = WM_APP + 44;
+unsafe extern "system" fn search_edit_proc(
+    h: HWND,
+    msg: u32,
+    w: WPARAM,
+    l: LPARAM,
+    id: usize,
+    _: usize,
+) -> LRESULT {
+    match msg {
+        WM_IME_STARTCOMPOSITION => {
+            SendMessageW(GetParent(h), COMPOSITION_MESSAGE, 1, 0);
+        }
+        WM_IME_ENDCOMPOSITION => {
+            SendMessageW(GetParent(h), COMPOSITION_MESSAGE, 0, 0);
+        }
+        WM_NCDESTROY => {
+            RemoveWindowSubclass(h, Some(search_edit_proc), id);
+        }
+        _ => {}
+    }
+    DefSubclassProc(h, msg, w, l)
+}
+unsafe fn normalize_edit(edit: HWND) {
+    let before = text(edit);
+    let (mut start, mut end) = (0u32, 0u32);
+    SendMessageW(
+        edit,
+        EM_GETSEL,
+        &mut start as *mut u32 as usize,
+        &mut end as *mut u32 as isize,
+    );
+    let (after, start, end) = zel_find::input::normalize_selection(&before, start, end);
+    if after != before {
+        label(edit, &after);
+        SendMessageW(edit, EM_SETSEL, start as usize, end as isize);
     }
 }
 fn main() {
@@ -614,7 +862,20 @@ fn main() {
             return;
         }
         let _mutex = mutex;
-        SetProcessDPIAware();
+        if windows_sys::Win32::UI::HiDpi::SetProcessDpiAwarenessContext(
+            windows_sys::Win32::UI::HiDpi::DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+        ) == 0
+        {
+            SetProcessDPIAware();
+        }
+        if render {
+            if let Some(d) = std::env::args().find_map(|s| {
+                s.strip_prefix("--render-dpi=")
+                    .and_then(|s| s.parse::<u32>().ok())
+            }) {
+                dpi::set_preview(d);
+            }
+        }
         let instance = GetModuleHandleW(null_mut());
         let mut wc: WNDCLASSW = std::mem::zeroed();
         wc.lpfnWndProc = Some(proc);
@@ -657,17 +918,33 @@ fn main() {
         let t = tx.clone();
         let latest = Arc::new(AtomicU64::new(0));
         let worker_latest = latest.clone();
-        if !render {
-            std::thread::spawn(move || {
-                engine_controlled(r, t, rx, ev, config_dir(), worker_latest)
-            });
-        }
+        let engine_stop = Arc::new(AtomicBool::new(false));
+        let worker_stop = engine_stop.clone();
+        let engine_join = if !render {
+            Some(std::thread::spawn(move || {
+                engine_managed(
+                    r,
+                    t,
+                    rx,
+                    ev,
+                    config_dir(),
+                    Control {
+                        latest: worker_latest,
+                        stop: worker_stop,
+                        ..Default::default()
+                    },
+                )
+            }))
+        } else {
+            None
+        };
         let heading = control(h, "STATIC", "Zel Find", 0, 20);
-        MoveWindow(heading, 28, 20, 650, 38, 1);
+        dpi::move_window(heading, 28, 20, 650, 38, 1);
         control(h, "STATIC", "文件名、拼音、完整路径，一搜就到。", 0, 21);
         control(h, "STATIC", "搜索文件", 0, 22);
         control(h, "STATIC", "搜索结果", 0, 23);
         let edit = control(h, "EDIT", "", WS_TABSTOP | ES_AUTOHSCROLL as u32, 1);
+        SetWindowSubclass(edit, Some(search_edit_proc), 1, 0);
         let list = control(
             h,
             "LISTBOX",
@@ -702,6 +979,9 @@ fn main() {
             (14, "设置范围"),
             (15, "刷新"),
             (16, "预览"),
+            (19, "清除筛选"),
+            (24, "加入搜索范围"),
+            (25, "诊断详情"),
         ] {
             control(h, "BUTTON", s, WS_TABSTOP | BS_OWNERDRAW as u32, id);
         }
@@ -713,12 +993,12 @@ fn main() {
             5,
         );
         let status = control(h, "STATIC", "正在读取索引…", 0, 6);
-        let font = theme::font(20, 400);
-        let path_font = theme::font(18, 400);
-        let title_font = theme::font(32, 600);
+        let font = theme::font_for(h, 20, 400);
+        let path_font = theme::font_for(h, 18, 400);
+        let title_font = theme::font_for(h, 32, 600);
         let bg = CreateSolidBrush(theme::BG);
         for id in [
-            1, 2, 3, 4, 5, 6, 7, 10, 11, 12, 13, 14, 15, 16, 20, 21, 22, 23,
+            1, 2, 3, 4, 5, 6, 7, 10, 11, 12, 13, 14, 15, 16, 19, 24, 25, 20, 21, 22, 23,
         ] {
             SendMessageW(GetDlgItem(h, id), WM_SETFONT, font as usize, 1);
         }
@@ -732,9 +1012,16 @@ fn main() {
             0,
             wide("输入文件名、拼音，或粘贴完整路径…").as_ptr() as isize,
         );
-        SendMessageW(list, LB_SETITEMHEIGHT, 0, 68);
-        let hotkey =
-            !render && RegisterHotKey(h, 1, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, 0x20) != 0;
+        SendMessageW(list, LB_SETITEMHEIGHT, 0, dpi::px(h, 68) as isize);
+        let mut shortcut = HotkeyState::inactive(hotkey::load(&config_dir()));
+        let mut hotkey_warning = String::new();
+        if !render {
+            if let Err(e) = shortcut.activate(&mut WindowsRegistration(h)) {
+                hotkey_warning = format!("{e} 请用托盘打开，或在设置中修改。");
+            }
+        }
+        ShowWindow(GetDlgItem(h, 19), SW_HIDE);
+        ShowWindow(GetDlgItem(h, 24), SW_HIDE);
         let a = Box::new(App {
             edit,
             list,
@@ -758,9 +1045,17 @@ fn main() {
             path_font,
             bg,
             settings: null_mut(),
-            hotkey,
+            shortcut,
+            hotkey_warning,
+            engine_stop,
+            engine_join,
+            index_info: IndexStatus::default(),
+            hint: SearchHint::default(),
+            query_stats: String::new(),
+            composing: false,
         });
         SetWindowLongPtrW(h, GWLP_USERDATA, Box::into_raw(a) as isize);
+        dpi::initial(h, 1060, 820);
         SendMessageW(h, WM_SIZE, 0, 0);
         SetTimer(h, 1, 100, None);
         if render {
@@ -772,7 +1067,7 @@ fn main() {
             }
             return;
         }
-        app(h).tray_ok = platform::tray(h, NIM_ADD);
+        app(h).tray_ok = platform::tray_named(h, NIM_ADD, &tray_title(app(h)));
         if !std::env::args().any(|s| s == "--background") || !app(h).tray_ok {
             ShowWindow(h, SW_SHOW);
         }
