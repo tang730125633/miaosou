@@ -1,5 +1,10 @@
 # 秒搜项目协作规则
 
+## 平台范围
+
+以下 AppKit、Swift、Quick Look 和 macOS 验收规则适用于根目录的 Mac 秒搜。用户已明确将 Windows Rust 版 Zel Find 收入本仓库，位于 `windows/`；该目录按其独立 `AGENTS.md` 和构建说明执行。不要用 Windows 构建替代 Mac 验收，也不要因添加 Windows 平台重排或改写 Mac 源码。
+
+
 ## 产品边界
 
 - 秒搜是原生 macOS 应用启动器与文件名检索器，`⌘ Space` 是主入口。

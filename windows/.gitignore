@@ -1,0 +1,8 @@
+/target*/
+/.build-cargo/
+/tools/
+/dist/
+/smoke-data/
+/smoke-files/
+*.exe
+/design-preview/

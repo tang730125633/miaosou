@@ -4,6 +4,14 @@
 
 # 秒搜 Miaosou
 
+## 平台版本
+
+- **macOS：秒搜 Miaosou** — Swift / AppKit；现有代码、安装流程与功能说明保持在仓库根目录。
+- **Windows：Zel Find** — Rust 原生桌面文件搜索器，源码和构建说明见 [windows/README.md](windows/README.md)。
+
+两个平台共用搜索工具品牌与图标，但功能边界并不完全相同。以下原有说明针对 macOS。
+
+
 <p align="center">
   <strong>比 Spotlight 更可控的个人 macOS 启动器。</strong><br>
   应用、文件、网站与最近常用，一次键入即可抵达。
