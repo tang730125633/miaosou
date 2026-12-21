@@ -2,9 +2,12 @@
 set -euo pipefail
 
 project_dir="${0:A:h}"
-app_dir="$project_dir/dist/秒搜.app"
+mkdir -p "$project_dir/dist"
+# Build in a fresh directory: older generated media may have been moved to symlinks.
+build_dir="$(mktemp -d "$project_dir/dist/build.XXXXXX")"
+app_dir="$build_dir/秒搜.app"
 icon_source="$project_dir/assets/app-icon.svg"
-iconset_dir="$project_dir/dist/AppIcon.iconset"
+iconset_dir="$build_dir/AppIcon.iconset"
 
 mkdir -p "$app_dir/Contents/MacOS"
 mkdir -p "$app_dir/Contents/Resources"
@@ -12,7 +15,7 @@ mkdir -p "$iconset_dir"
 render_icon() {
   /usr/bin/sips -z "$2" "$2" -s format png "$icon_source" --out "$iconset_dir/$1" >/dev/null
 }
-render_icon icon_16x16.png 16
+if [[ -f "$icon_source" ]] && /usr/bin/sips -z 16 16 -s format png "$icon_source" --out "$iconset_dir/icon_16x16.png" >/dev/null 2>&1; then
 render_icon icon_16x16@2x.png 32
 render_icon icon_32x32.png 32
 render_icon icon_32x32@2x.png 64
@@ -23,16 +26,41 @@ render_icon icon_256x256@2x.png 512
 render_icon icon_512x512.png 512
 render_icon icon_512x512@2x.png 1024
 /usr/bin/iconutil -c icns "$iconset_dir" -o "$app_dir/Contents/Resources/AppIcon.icns"
-/usr/bin/swiftc -swift-version 5 -O \
-  -framework AppKit -framework Carbon -framework QuickLookUI \
-  "$project_dir/main.swift" \
-  -o "$app_dir/Contents/MacOS/秒搜"
+else
+  # Keep the existing app icon when the external SVG symlink is unavailable.
+  /usr/bin/ditto "$project_dir/assets/AppIcon.icns" "$app_dir/Contents/Resources/AppIcon.icns"
+fi
+/bin/sh "$project_dir/macOS/prepare-core.sh"
+/usr/bin/swift build --package-path "$project_dir" -c release --product Miaosou --jobs 2
+/usr/bin/ditto "$project_dir/.build/release/Miaosou" "$app_dir/Contents/MacOS/秒搜"
 /usr/bin/plutil -lint "$project_dir/Info.plist"
 /usr/bin/ditto "$project_dir/Info.plist" "$app_dir/Contents/Info.plist"
 /usr/bin/ditto "$project_dir/bookmarks.json" "$app_dir/Contents/Resources/bookmarks.json"
+/usr/bin/ditto "$project_dir/THIRD_PARTY_NOTICES.txt" "$app_dir/Contents/Resources/THIRD_PARTY_NOTICES.txt"
+/usr/bin/ditto "$project_dir/vendor/OilFind/LICENSE" "$app_dir/Contents/Resources/OilFind-LICENSE.txt"
+/usr/bin/ditto "$project_dir/vendor/OilFind/PROVENANCE.md" "$app_dir/Contents/Resources/OilFind-PROVENANCE.md"
 # 固定签名身份：优先用 Apple Development 证书（权限不随重编译失效），没有则回退临时签名
 /usr/bin/codesign --force --deep --sign "Apple Development" "$app_dir" 2>/dev/null || /usr/bin/codesign --force --deep --sign - "$app_dir"
-"$app_dir/Contents/MacOS/秒搜" --self-check
+if [[ "${1:-}" == "--headless-build" ]]; then
+  "$app_dir/Contents/MacOS/秒搜" --headless-self-check
+else
+  "$app_dir/Contents/MacOS/秒搜" --self-check
+fi
+"$app_dir/Contents/MacOS/秒搜" --topic-self-check
+/usr/bin/codesign --verify --deep --strict "$app_dir"
+if [[ -e "$project_dir/dist/秒搜.app" ]]; then
+  /bin/mv "$project_dir/dist/秒搜.app" "$build_dir/previous.app"
+fi
+/bin/mv "$app_dir" "$project_dir/dist/秒搜.app"
+app_dir="$project_dir/dist/秒搜.app"
+if [[ "${1:-}" == "--headless-build" ]]; then
+  echo "无界面构建完成，未测试系统剪贴板或安装：$app_dir"
+  exit 0
+fi
+if [[ "${1:-}" == "--build-only" ]]; then
+  echo "秒搜已构建并通过自检：$app_dir"
+  exit 0
+fi
 /usr/bin/pkill -x "秒搜" 2>/dev/null || true
 for _ in {1..30}; do
   /usr/bin/pgrep -x "秒搜" >/dev/null || break
