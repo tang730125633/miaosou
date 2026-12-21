@@ -479,7 +479,7 @@ private func topicMatches(_ topic: LocalAITopic, query: String) -> Bool {
 }
 
 private enum TopicReadError: Error { case unavailable }
-private func topicRows(database: URL, sql: String) throws -> [[String: String]] {
+private func visitTopicRows(database: URL, sql: String, visit: ([String: String]) throws -> Void) throws {
     var db: OpaquePointer?
     guard sqlite3_open_v2(database.path, &db, SQLITE_OPEN_READONLY | SQLITE_OPEN_NOMUTEX, nil) == SQLITE_OK else {
         if let db { sqlite3_close(db) }; throw TopicReadError.unavailable
@@ -489,18 +489,18 @@ private func topicRows(database: URL, sql: String) throws -> [[String: String]] 
     var statement: OpaquePointer?
     guard sqlite3_prepare_v2(db, sql, -1, &statement, nil) == SQLITE_OK else { throw TopicReadError.unavailable }
     defer { sqlite3_finalize(statement) }
-    var rows: [[String: String]] = []
+    var count = 0
+    let names = (0..<sqlite3_column_count(statement)).map { String(cString: sqlite3_column_name(statement, $0)) }
     var status = sqlite3_step(statement)
-    while status == SQLITE_ROW && rows.count < 10_000 {
+    while status == SQLITE_ROW && count < 10_000 {
         var row: [String: String] = [:]
         for column in 0..<sqlite3_column_count(statement) {
-            let name = String(cString: sqlite3_column_name(statement, column))
+            let name = names[Int(column)]
             row[name] = sqlite3_column_text(statement, column).map { String(cString: $0) } ?? ""
         }
-        rows.append(row); status = sqlite3_step(statement)
+        try visit(row); count += 1; status = sqlite3_step(statement)
     }
-    guard status == SQLITE_DONE || rows.count == 10_000 else { throw TopicReadError.unavailable }
-    return rows
+    guard status == SQLITE_DONE || count == 10_000 else { throw TopicReadError.unavailable }
 }
 
 private final class LocalAITopicCatalog {
@@ -510,6 +510,10 @@ private final class LocalAITopicCatalog {
     private var cachedNote = ""
     private let home: URL
     init(home: URL = FileManager.default.homeDirectoryForCurrentUser) { self.home = home }
+
+    func releaseCache() {
+        cached = []; cachedSources = []; cachedAt = .distantPast; cachedNote = ""
+    }
 
     func load(sources: Set<String>, cancelled: () -> Bool) -> ([LocalAITopic], String) {
         guard !sources.isEmpty else { return ([], "请在设置中开启 Codex 或 Claude 来源") }
@@ -523,21 +527,29 @@ private final class LocalAITopicCatalog {
                 .sorted { (Int($0.deletingPathExtension().lastPathComponent.dropFirst(6)) ?? 0) > (Int($1.deletingPathExtension().lastPathComponent.dropFirst(6)) ?? 0) }
             if let database = databases.first {
                 do {
-                    let columns = Set(try topicRows(database: database, sql: "PRAGMA table_info(threads)").compactMap { $0["name"] })
+                    var columns = Set<String>()
+                    try visitTopicRows(database: database, sql: "PRAGMA table_info(threads)") { row in
+                        if let name = row["name"] { columns.insert(name) }
+                    }
                     guard columns.contains("id"), columns.contains("title") else { throw TopicReadError.unavailable }
                     func column(_ name: String, fallback: String = "''") -> String { columns.contains(name) ? "COALESCE(\(name),\(fallback))" : fallback }
                     let title = columns.contains("name") ? "COALESCE(NULLIF(name,''),title,'')" : "COALESCE(title,'')"
                     let sql = "SELECT id,substr(\(title),1,120) AS title,substr(\(column("first_user_message")),1,2000) AS excerpt,substr(\(column("preview")),1,1000) AS preview,\(column("cwd")) AS project,\(column("updated_at", fallback: "0")) AS modified,\(column("source")) AS source FROM threads ORDER BY \(column("updated_at", fallback: "0")) DESC LIMIT 10000"
-                    for row in try topicRows(database: database, sql: sql) {
-                        if cancelled() { return ([], "已取消") }
-                        guard let id = row["id"], let link = topicLink(id: id, provider: "Codex"), !(row["source"] ?? "").contains("subagent") else { continue }
+                    try visitTopicRows(database: database, sql: sql) { row in
+                        if cancelled() { throw CancellationError() }
+                        guard let id = row["id"], let link = topicLink(id: id, provider: "Codex"), !(row["source"] ?? "").contains("subagent") else { return }
                         let excerpt = [row["excerpt"], row["preview"]].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: "\n")
                         let title = (row["title"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-                        guard !title.isEmpty || !excerpt.isEmpty else { continue }
+                        guard !title.isEmpty || !excerpt.isEmpty else { return }
                         topics.append(LocalAITopic(id: id, provider: "Codex", title: title.isEmpty ? String(excerpt.prefix(80)) : title,
                             excerpt: excerpt, project: row["project"] ?? "", modified: Date(timeIntervalSince1970: Double(row["modified"] ?? "") ?? 0), link: link, record: nil))
                     }
-                } catch { failures.append("Codex 目录暂不可读") }
+                } catch is CancellationError {
+                    return ([], "已取消")
+                } catch {
+                    topics.removeAll()
+                    failures.append("Codex 目录暂不可读")
+                }
             } else { failures.append("未发现本机 Codex 话题目录") }
         }
         if sources.contains("Claude"), !cancelled() {
@@ -1307,7 +1319,12 @@ private final class SearchViewController: NSViewController, NSSearchFieldDelegat
     private let tableView = ResultsTableView()
     private let scrollView = NSScrollView()
     private let footerLabel = NSTextField(labelWithString: "↑↓ 选择   Space 预览文件   ↩ 打开   ⌘↩ 在访达显示   可拖动文件   ⌘Space 显示/隐藏")
-    private var applications = installedApplications()
+    private var applications = installedApplications() {
+        didSet { launcherQuery = nil }
+    }
+    // File changes do not change launcher aliases, bookmarks or preferences.
+    private var launcherQuery: String?
+    private var launcherCategory: SearchCategory?
     private let bookmarks = loadBookmarks()
     private var websiteResults: [SearchItem] = []
     private var appResults: [SearchItem] = []
@@ -1324,7 +1341,7 @@ private final class SearchViewController: NSViewController, NSSearchFieldDelegat
     private var excludedRecommendationBundleID: String?
     private var lastApplicationRefresh = Date()
     private var isRefreshingApplications = false
-    private let searchQueue = DispatchQueue(label: "com.tang.miaosou.search", qos: .utility)
+    private let searchQueue = DispatchQueue(label: "com.tang.miaosou.search", qos: .utility, autoreleaseFrequency: .workItem)
     private var localIndex = DiskSearchIndex()
     private var searchJob: SearchJob?
     private var indexStatus = "正在载入文件清单…"
@@ -1441,6 +1458,20 @@ private final class SearchViewController: NSViewController, NSSearchFieldDelegat
         }
     }
 
+    override func viewDidDisappear() {
+        super.viewDidDisappear()
+        // Reopening already starts a fresh search. Do not retain thousands of
+        // rows, old volume snapshots or AI excerpts while the launcher is hidden.
+        searchGeneration += 1
+        fileSearchWorkItem?.cancel(); fileSearchWorkItem = nil
+        searchJob?.cancel(); searchJob = nil
+        isSearchingFiles = false; isSearchingHiddenConfigs = false
+        launcherQuery = nil
+        results = []; fileResults = []; topicResults = []
+        tableView.reloadData()
+        searchQueue.async { [topicCatalog] in topicCatalog.releaseCache() }
+    }
+
     private func connectFileIndex() {
         localIndex.onChange = { [weak self] sources, note in
             guard let self else { return }
@@ -1449,6 +1480,14 @@ private final class SearchViewController: NSViewController, NSSearchFieldDelegat
             self.indexStatus = note; self.isIndexingFiles = note.contains("正在")
             self.settingsIndexLabel.stringValue = note
             guard self.view.window?.isVisible == true else { return }
+            if !sourceSetChanged && self.searchField.stringValue.isEmpty && self.selectedCategory == .all {
+                // The empty launcher has no file rows. Keep its live coverage
+                // count without reloading icons or recomputing favorite scores.
+                let prefix = self.appResults.first?.kind == .recommendation ? "推荐打开 · 最近和常用优先" : "已找到 \(self.applications.count) 个应用"
+                let status = prefix + " · " + note
+                if self.statusLabel.stringValue != status { self.statusLabel.stringValue = status }
+                return
+            }
             if sourceSetChanged { self.performSearch() }
             else if !self.isSearchingFiles { self.performSearch(preserveResults: true) }
             else { self.updateResults() }
@@ -1858,14 +1897,17 @@ private final class SearchViewController: NSViewController, NSSearchFieldDelegat
 
     private func performSearch(preserveResults: Bool = false) {
         searchGeneration += 1
-        fileSearchWorkItem?.cancel()
-        searchJob?.cancel()
-        if !preserveResults { fileResults = []; topicResults = []; totalFileMatches = 0; fileSearchMs = 0 }
+        fileSearchWorkItem?.cancel(); fileSearchWorkItem = nil
+        searchJob?.cancel(); searchJob = nil
+        if !preserveResults {
+            launcherQuery = nil
+            fileResults = []; topicResults = []; totalFileMatches = 0; fileSearchMs = 0
+        }
         searchLimited = false
         let query = searchField.stringValue
         isSearchingHiddenConfigs = hiddenConfigQuery(query) != nil
         isSearchingFiles = selectedCategory == .aiTopic || (query != "." && (!query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || (selectedCategory != .all && selectedCategory != .application)))
-        updateResults()
+        if !preserveResults || !isSearchingFiles { updateResults() }
         guard isSearchingFiles else { return }
         let job = SearchJob(), generation = searchGeneration, snapshot = indexSources
         let category = selectedCategory
@@ -2007,6 +2049,8 @@ private final class SearchViewController: NSViewController, NSSearchFieldDelegat
     private func updateResults() {
         let selectedURL = results.indices.contains(tableView.selectedRow) ? results[tableView.selectedRow].url : nil
         let query = searchField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        let reuseLauncher = launcherQuery == query && launcherCategory == selectedCategory
+        launcherQuery = nil
         if query.isEmpty {
             websiteResults = favoriteWebsiteResults(bookmarks)
             let recommendations = recommendedApplications(applications, excluding: excludedRecommendationBundleID)
@@ -2048,22 +2092,26 @@ private final class SearchViewController: NSViewController, NSSearchFieldDelegat
             }
         } else {
             let directWebsite = directWebsiteResult(query: query)
-            websiteResults = directWebsite.map { [$0] } ?? []
-            websiteResults += bookmarkResults(query: query, bookmarks: bookmarks)
-                .filter { $0.url != directWebsite?.url }
-            let parsed = fileQuery(query)
-            appResults = applications.compactMap { app in
-                guard let score = applicationMatchScore(query: query, parsed: parsed, app: app) else { return nil }
-                return SearchItem(kind: .application, title: app.name, subtitle: app.url.path, url: app.url, score: score,
-                                  modifiedAt: .distantPast, preferenceScore: appPreferenceScore(app))
+            if !reuseLauncher {
+                websiteResults = directWebsite.map { [$0] } ?? []
+                websiteResults += bookmarkResults(query: query, bookmarks: bookmarks)
+                    .filter { $0.url != directWebsite?.url }
+                let parsed = fileQuery(query)
+                appResults = applications.compactMap { app in
+                    guard let score = applicationMatchScore(query: query, parsed: parsed, app: app) else { return nil }
+                    return SearchItem(kind: .application, title: app.name, subtitle: app.url.path, url: app.url, score: score,
+                                      modifiedAt: .distantPast, preferenceScore: appPreferenceScore(app))
+                }
+                .sorted {
+                    if $0.score != $1.score { return $0.score < $1.score }
+                    if $0.preferenceScore != $1.preferenceScore { return $0.preferenceScore > $1.preferenceScore }
+                    return $0.title < $1.title
+                }
+                .prefix(selectedCategory == .application ? applications.count : 10)
+                .map { $0 }
             }
-            .sorted {
-                if $0.score != $1.score { return $0.score < $1.score }
-                if $0.preferenceScore != $1.preferenceScore { return $0.preferenceScore > $1.preferenceScore }
-                return $0.title < $1.title
-            }
-            .prefix(selectedCategory == .application ? applications.count : 10)
-            .map { $0 }
+            launcherQuery = query
+            launcherCategory = selectedCategory
             statusLabel.stringValue = directWebsite != nil
                 ? "网址已识别 · 回车用 Chrome 打开"
                 : (!websiteResults.isEmpty
@@ -2174,7 +2222,7 @@ private final class SearchViewController: NSViewController, NSSearchFieldDelegat
             }
         }
         let items = page.entries.compactMap { file -> SearchItem? in
-            let url = URL(fileURLWithPath: file.path)
+            let url = URL(fileURLWithPath: file.path, isDirectory: file.kind == 1 || file.kind == 2)
             if file.kind == 2 && isInternalApplication(url) { return nil }
             let kind: ItemKind = file.kind == 1 ? .folder : (file.kind == 2 ? .application : .file)
             return SearchItem(kind: kind, title: file.name,
@@ -2492,7 +2540,7 @@ private func runLauncherPreferenceSelfCheck() {
     print("PASS: personal preferences, safe URL merge, multiword sites, relevance before affinity, local usage and current-app exclusion")
 }
 
-private func runSelfCheck() {
+private func runSelfCheck(headless: Bool = false) {
     runLauncherPreferenceSelfCheck()
     precondition(isFinderRevealShortcut(keyCode: UInt16(kVK_Return), modifiers: .command))
     precondition(isFinderRevealShortcut(keyCode: UInt16(kVK_ANSI_KeypadEnter), modifiers: [.command, .numericPad]))
@@ -2592,14 +2640,16 @@ private func runSelfCheck() {
         precondition(fuzzyScore(query: "小火箭", candidate: shadowrocket.searchable) != nil)
     }
     precondition(fuzzyScore(query: "小火箭", candidate: appAliases["com.liguangming.Shadowrocket"]!.joined(separator: " ")) != nil)
-    let board = NSPasteboard.withUniqueName()
     let copyURL = URL(fileURLWithPath: "/tmp/中文 文件.md")
-    copyFileURL(copyURL, to: board)
-    precondition(board.string(forType: .string) == copyURL.path)
-    precondition(board.string(forType: .fileURL) == copyURL.absoluteString)
-    copyFileURL(copyURL, to: board, nameOnly: true)
-    precondition(board.string(forType: .string) == "中文 文件.md" && board.string(forType: .fileURL) == nil)
-    board.releaseGlobally()
+    if !headless {
+        let board = NSPasteboard.withUniqueName()
+        copyFileURL(copyURL, to: board)
+        precondition(board.string(forType: .string) == copyURL.path)
+        precondition(board.string(forType: .fileURL) == copyURL.absoluteString)
+        copyFileURL(copyURL, to: board, nameOnly: true)
+        precondition(board.string(forType: .string) == "中文 文件.md" && board.string(forType: .fileURL) == nil)
+        board.releaseGlobally()
+    } else { print("SKIP: macOS pasteboard service (headless)") }
     let cancelled = SearchJob(); cancelled.cancel()
     precondition(cancelled.cancelled)
     precondition(directFileMatches(query: "基础", files: [sample], cancelled: { true }).isEmpty)
@@ -2632,7 +2682,7 @@ private func runSelfCheck() {
     defaults.set(false, forKey: "previewWithSpace")
     precondition(!settingEnabled("previewWithSpace", defaults: defaults))
     print("PASS: multilingual app names, multiword aliases, real Music discovery, categories and persistent settings")
-    print("PASS: search, previews, dual-format copy, names, cancellation and path boundaries")
+    print("PASS: search, previews, names, cancellation and path boundaries")
 }
 
 // Runs only on an isolated tiny fixture, never indexes the user's disk.
@@ -2688,6 +2738,11 @@ if CommandLine.arguments.contains("--topic-count") {
 
 if CommandLine.arguments.contains("--index-self-check") {
     try runIndexSelfCheck()
+    exit(0)
+}
+
+if CommandLine.arguments.contains("--headless-self-check") {
+    runSelfCheck(headless: true)
     exit(0)
 }
 

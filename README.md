@@ -23,7 +23,26 @@
   · <a href="./bookmarks.json">网站书签</a>
 </p>
 
-## 本地新版 0.14.0：常用应用与网站优先
+## macOS 0.15.1 低内存版
+
+本分支需要 macOS 14 或更高版本。下方旧 Release 的安装包不包含此版改动。
+
+- 大型索引使用私有文件映射。未改动的页可由系统回收，新增内容使用可写空间。系统无法映射某列时保留堆内存实现。
+- 兼容 v2、v3 索引。旧缓存的大型未对齐字段在后台迁移到 v4。保存时用临时文件原子替换，回退旧程序可能触发索引重建。
+- 搜索保留完整命中计数，按原有顺序合并单盘和多盘结果。普通搜索最多显示 200 项，后缀模式 5000 项。窗口隐藏后释放旧查询、文件结果和话题缓存。
+- 扫描进度计时器只在扫描期间运行。全盘变更仍由 FSEvents 监听，应用与书签排名不随无关文件变动重复计算。
+
+上游原始源码和校验清单保存在 `vendor/OilFind`。构建脚本在 `dist/Core` 副本上应用 `macOS/low-memory.patch`，再加入 `MappedColumn.swift`。直接使用 SwiftPM 前先执行下面的第一条命令。
+
+```sh
+sh macOS/prepare-core.sh
+swift test
+./build.command --build-only
+```
+
+无桌面环境可以使用 `./build.command --headless-build`，跳过系统剪贴板测试且不安装。完整验收仍需桌面会话，检查粘贴、实时文件事件及全局快捷键。
+
+## 0.14.0 常用应用与网站优先
 
 - 可在本机 `~/Library/Application Support/com.tang.miaosou/launcher-profile.json` 保存常用应用的 Bundle ID、名称/别名、权重，以及常用网站入口；个人清单不打包、不放入仓库。
 - 保留内置 bookmarks.json，与个人网站按 URL 合并关键词；只接受合法 HTTP(S) 地址，拒绝 URL 内嵌用户名/密码和其他协议。
@@ -62,7 +81,7 @@
 
 未使用 Rust，没有后台模型调用或文件上传。上游 MIT 许可与固定版本记录随安装包保留。
 
-## 0.12.0 已有功能
+## 0.12.0 历史变更（索引范围已由 0.13.0 更新）
 
 - 修复目录枚举误调用：普通文件不再触发跳过后续兄弟项目，文件夹里多个文件和子目录都会继续扫描。
 - 所选桌面、文稿、下载目录递归索引所有层级，取消三层与每目录五万项截断；仍跳过隐藏项、开发依赖和应用包内部，不跟随符号链接。
@@ -255,9 +274,9 @@ miaosou/
 └── assets/readme/   # GitHub README 视觉资产与真实截图
 ```
 
-## Release
+## 旧版 Release
 
-- 最新版本：[秒搜 v0.7.0](https://github.com/tang730125633/miaosou/releases/tag/v0.7.0)
+- 旧版下载：[秒搜 v0.7.0](https://github.com/tang730125633/miaosou/releases/tag/v0.7.0)
 - 平台：macOS 13+ / Apple Silicon
 
 ## 开源协议

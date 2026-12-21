@@ -12,7 +12,8 @@ let package = Package(
     products: [.executable(name: "Miaosou", targets: ["Miaosou"])],
     targets: [
         .target(name: "COilFind", path: "vendor/OilFind/Sources/COilFind", publicHeadersPath: "include"),
-        .target(name: "OilFindCore", dependencies: ["COilFind"], path: "vendor/OilFind/Sources/OilFindCore"),
+        .target(name: "OilFindCore", dependencies: ["COilFind"], path: "dist/Core"),
+        .testTarget(name: "LowMemoryTests", dependencies: ["OilFindCore"], path: "macOS/Tests"),
         .executableTarget(
             name: "Miaosou", dependencies: ["OilFindCore"], path: ".",
             exclude: appExcludedPaths, sources: ["main.swift", "DiskSearch.swift"],

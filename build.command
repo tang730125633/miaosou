@@ -15,8 +15,7 @@ mkdir -p "$iconset_dir"
 render_icon() {
   /usr/bin/sips -z "$2" "$2" -s format png "$icon_source" --out "$iconset_dir/$1" >/dev/null
 }
-if [[ -f "$icon_source" ]]; then
-render_icon icon_16x16.png 16
+if [[ -f "$icon_source" ]] && /usr/bin/sips -z 16 16 -s format png "$icon_source" --out "$iconset_dir/icon_16x16.png" >/dev/null 2>&1; then
 render_icon icon_16x16@2x.png 32
 render_icon icon_32x32.png 32
 render_icon icon_32x32@2x.png 64
@@ -31,6 +30,7 @@ else
   # Keep the existing app icon when the external SVG symlink is unavailable.
   /usr/bin/ditto "$project_dir/assets/AppIcon.icns" "$app_dir/Contents/Resources/AppIcon.icns"
 fi
+/bin/sh "$project_dir/macOS/prepare-core.sh"
 /usr/bin/swift build --package-path "$project_dir" -c release --product Miaosou --jobs 2
 /usr/bin/ditto "$project_dir/.build/release/Miaosou" "$app_dir/Contents/MacOS/秒搜"
 /usr/bin/plutil -lint "$project_dir/Info.plist"
@@ -41,13 +41,22 @@ fi
 /usr/bin/ditto "$project_dir/vendor/OilFind/PROVENANCE.md" "$app_dir/Contents/Resources/OilFind-PROVENANCE.md"
 # 固定签名身份：优先用 Apple Development 证书（权限不随重编译失效），没有则回退临时签名
 /usr/bin/codesign --force --deep --sign "Apple Development" "$app_dir" 2>/dev/null || /usr/bin/codesign --force --deep --sign - "$app_dir"
-"$app_dir/Contents/MacOS/秒搜" --self-check
+if [[ "${1:-}" == "--headless-build" ]]; then
+  "$app_dir/Contents/MacOS/秒搜" --headless-self-check
+else
+  "$app_dir/Contents/MacOS/秒搜" --self-check
+fi
+"$app_dir/Contents/MacOS/秒搜" --topic-self-check
 /usr/bin/codesign --verify --deep --strict "$app_dir"
 if [[ -e "$project_dir/dist/秒搜.app" ]]; then
   /bin/mv "$project_dir/dist/秒搜.app" "$build_dir/previous.app"
 fi
 /bin/mv "$app_dir" "$project_dir/dist/秒搜.app"
 app_dir="$project_dir/dist/秒搜.app"
+if [[ "${1:-}" == "--headless-build" ]]; then
+  echo "无界面构建完成，未测试系统剪贴板或安装：$app_dir"
+  exit 0
+fi
 if [[ "${1:-}" == "--build-only" ]]; then
   echo "秒搜已构建并通过自检：$app_dir"
   exit 0

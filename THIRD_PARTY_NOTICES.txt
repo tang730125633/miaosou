@@ -1,5 +1,6 @@
 Full-disk indexing/search/event/caching core: OilFindCore + COilFind (Swift + C)
-Vendored unchanged at 8f7b9db9e9785eb0a75746fa7f3c66fd47aae6c8.
+Based on 8f7b9db9e9785eb0a75746fa7f3c66fd47aae6c8. Original sources preserved.
+Build-time adaptations: private file mappings, aligned v4 cache, bounded result pages.
 See vendor/OilFind/LICENSE and PROVENANCE.md; both are included in the app bundle.
 
 Query parser (Query.swift) and pinyin table (Pinyin.swift) adapted from Oil Find

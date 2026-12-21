@@ -37,7 +37,8 @@ func searchDiskSources(_ text: String, sources: [OilFindCore.SearchSource], kind
         let regex = try! NSRegularExpression(pattern: "^" + NSRegularExpression.escapedPattern(for: exactName) + "$", options: .caseInsensitive)
         query.clauses[0].alternatives[0].matcher = .regex(regex, onPath: false)
     }
-    let options = OilFindCore.SearchOptions(sort: modifiedFirst ? .modified : .relevance, kind: extraExtensions.isEmpty ? kind : nil)
+    var options = OilFindCore.SearchOptions(sort: modifiedFirst ? .modified : .relevance, kind: extraExtensions.isEmpty ? kind : nil)
+    options.pageLimit = limit
     var selected: [(OilFindCore.IndexStore, UInt32)] = []
     let total: Int, milliseconds: Double
     if sources.count == 1 {
@@ -139,10 +140,14 @@ final class DiskSearchIndex {
                 observers.append(NSWorkspace.shared.notificationCenter.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in self?.reconcileVolumes() })
             }
         }
+    }
+    private func trackProgress(_ scanning: Bool) {
+        guard scanning else { timer?.invalidate(); timer = nil; return }
+        guard timer == nil else { return }
         timer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
-            guard let self, self.active, !self.isReady else { return }
-            self.updateState(changed: false)
+            self?.updateState(changed: false)
         }
+        timer?.tolerance = 0.2
     }
     private func reconcileVolumes() {
         guard active else { return }
@@ -190,6 +195,7 @@ final class DiskSearchIndex {
         let blocked = coverage[.noAccess].count, cloud = coverage[.cloud].count
         let unavailable = sourcesByID.values.filter { $0.manager.state == .idle }.count
         let scanning = sourcesByID.values.contains { $0.manager.state == .scanning || $0.manager.state == .loading || $0.manager.isRescanning }
+        trackProgress(scanning)
         let status = scanning ? "正在扫描全盘 · 已读取 \(max(count, progress)) 项" : "全盘索引 \(count) 项 · \(sourcesByID.count) 个磁盘"
         let note = status + (blocked > 0 ? " · \(blocked) 处无权限" : "") + (cloud > 0 ? " · \(cloud) 处仅在云端" : "") + (unavailable > 0 ? " · \(unavailable) 个来源无法读取" : "")
         if changed { onChange?(sources, note) } else { onProgress?(note) }

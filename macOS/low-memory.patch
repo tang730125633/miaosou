@@ -1,0 +1,333 @@
+--- a/IndexManager.swift
++++ b/IndexManager.swift
+@@ -168,18 +168,24 @@
+                     self.eventQueue.async {
+                         guard self.valid(token) else { return }
+                         self.locked { self.currentStore = s; self.hashMs = 0 }
+-                        self.saveQueue.sync { self.savedStore = s; self.savedVersion = rootChanged ? UInt64.max : s.version }
++                        self.saveQueue.sync { self.savedStore = s; self.savedVersion = (rootChanged || s.needsAlignment) ? UInt64.max : s.version }
+                         self.setState(.ready); self.notifyIndex(replaced: true)
+                         DispatchQueue.global(qos: .utility).async { _ = Pinyin.shared }
+                         self.onBeforeLoadedHashBuild?()
+                         let begin = CFAbsoluteTimeGetCurrent()
+-                        let built = s.makeHash()
++                        let built = s.read { s.makeHash() }
+                         s.write { s.installHash(built) }
+                         self.locked { self.hashMs = (CFAbsoluteTimeGetCurrent() - begin) * 1000 }
+                         let updater = IndexUpdater(config: config)
+                         self.onUpdaterCreated?(updater)
+                         self.locked { self.updater = updater }
+                         self.startWatcher(s, token: token); self.startTimer()
++                        if s.needsAlignment {
++                            self.saveQueue.async { [weak self] in
++                                guard let self, self.valid(token), self.store === s else { return }
++                                self.saveChanged()
++                            }
++                        }
+                         self.scanLatestConfigIfNeeded()
+                         if UInt64(Date().timeIntervalSince1970) > s.scanFinishedAt + 7*86400 {
+                             self.eventQueue.asyncAfter(deadline: .now()+60) { [weak self] in if let self, self.valid(token) { self.rescan() } }
+@@ -390,6 +396,8 @@
+         #endif
+         let config = self.config
+         onRescanStart?()
++        let callback = locked { stateCallback }
++        DispatchQueue.main.async { callback?(.ready) }
+         scanQueue.async { [weak self] in
+             if let self, self.valid(token) {
+                 self.scan(config: config, token: token, isRescan: true, uuid: self.deviceUUID(config: config))
+--- a/IndexStore.swift
++++ b/IndexStore.swift
+@@ -23,6 +23,9 @@
+     public var hashReady: Bool { table != nil }
+     internal var tableUsed = 0
+     internal var fullKey: [UInt8] = [], initialKey: [UInt8] = []
++    // Keyed by the exposed (possibly non-page-aligned) column address.
++    internal var needsAlignment = false
++    internal var mappings: [UnsafeMutableRawPointer: MappedColumn] = [:]
+     private var rwlock = pthread_rwlock_t()
+     private static func alloc<T>(_ type: T.Type, _ count: Int) -> UnsafeMutablePointer<T> {
+         let ptr = malloc(max(1, count) * MemoryLayout<T>.stride)!
+@@ -42,9 +45,9 @@
+         pthread_rwlock_init(&rwlock, nil)
+     }
+     deinit {
+-        free(nameOff); free(parent); free(sizeC); free(mtime)
+-        free(flags); free(depth); free(kind); free(names)
+-        free(table); free(altOff); free(altOwner); free(altNames)
++        releaseColumn(nameOff); releaseColumn(parent); releaseColumn(sizeC); releaseColumn(mtime)
++        releaseColumn(flags); releaseColumn(depth); releaseColumn(kind); releaseColumn(names)
++        free(table); releaseColumn(altOff); releaseColumn(altOwner); releaseColumn(altNames)
+         pthread_rwlock_destroy(&rwlock)
+     }
+     public func read<T>(_ body: () throws -> T) rethrows -> T { pthread_rwlock_rdlock(&rwlock); defer { pthread_rwlock_unlock(&rwlock) }; return try body() }
+--- a/IndexStore+Mutation.swift
++++ b/IndexStore+Mutation.swift
+@@ -81,6 +81,13 @@
+         return i
+     }
+     private func grow<T>(_ pointer: inout UnsafeMutablePointer<T>, to n: Int) {
++        if let mapping = mappings.removeValue(forKey: UnsafeMutableRawPointer(pointer)) {
++            let newBytes = max(1, n) * MemoryLayout<T>.stride
++            let replacement = malloc(newBytes)!
++            _ = withExtendedLifetime(mapping) { memcpy(replacement, pointer, min(newBytes, mapping.capacity)) }
++            pointer = replacement.bindMemory(to: T.self, capacity: max(1, n))
++            return
++        }
+         pointer = realloc(pointer, max(1, n) * MemoryLayout<T>.stride)!.bindMemory(to: T.self, capacity: max(1, n))
+     }
+     private func ensureEntries() {
+@@ -154,11 +161,17 @@
+         if !caseSensitiveNames && old.count == name.count && !old.elementsEqual(name) && sift_name_equal_folded(old.baseAddress, old.count, name.baseAddress, name.count) != 0 && !name.isEmpty {
+             names.advanced(by: Int(nameOff[n])).update(from: name.baseAddress!, count: name.count)
+         }
+-        sizeC[n] = attrs.type == 1 ? 0 : Self.encodeSize(attrs.size); mtime[n] = UInt32(clamping: attrs.mtime)
++        // An unchanged field should not dirty an entire private file page.
++        let size = attrs.type == 1 ? 0 : Self.encodeSize(attrs.size)
++        let timestamp = UInt32(clamping: attrs.mtime)
++        if sizeC[n] != size { sizeC[n] = size }
++        if mtime[n] != timestamp { mtime[n] = timestamp }
+         let p = Int(parent[n])
+         let inherited = Classifier.inheritedForChildren(dirFlags: flags[p], dirName: nameBytes(parent[n]), dirDepth: depth[p], parentName: nameBytes(parent[Int(parent[p])]), isHome: UInt32(p) == homeIndex)
+-        flags[n] = Classifier.flags(name: name, type: attrs.type, bsdFlags: attrs.bsdFlags, inherited: inherited)
+-        kind[n] = Classifier.kind(name: name, flags: flags[n])
++        let newFlags = Classifier.flags(name: name, type: attrs.type, bsdFlags: attrs.bsdFlags, inherited: inherited)
++        let newKind = Classifier.kind(name: name, flags: newFlags)
++        if flags[n] != newFlags { flags[n] = newFlags }
++        if kind[n] != newKind { kind[n] = newKind }
+         return i
+     }
+     @discardableResult public func remove(_ i: UInt32) -> Bool {
+--- a/IndexStore+Persistence.swift
++++ b/IndexStore+Persistence.swift
+@@ -4,22 +4,33 @@
+
+ public enum IndexPersistenceError: Error { case noSpace, io(Int32) }
+ extension IndexStore {
+-    private var fileLength: Int { 256 + rootPath.utf8.count + (count+1)*4 + count*4*3 + count*3 + namesLen + (altCount+1)*4 + altCount*4 + altLen }
++    private var fileLength: Int { 256 + alignedRootLength + (count+1)*4 + count*4*3 + count*3 + namesLen + (altCount+1)*4 + altCount*4 + altLen }
+     public func save(to path: String) throws {
+         try read { try saveLocked(to: path) }
+     }
+     internal func saveSnapshot(to path: String) throws -> UInt64 {
+-        try read { try saveLocked(to: path); return version }
++        // Keep the exact inode written under the read lock. Never reopen by name:
++        // a second process could have published a different snapshot by then.
++        var snapshot: Int32 = -1
++        let saved = try read { try saveLocked(to: path, keep: { snapshot = dup($0) }); return version }
++        if snapshot >= 0 {
++            defer { close(snapshot) }
++            write {
++                if version == saved { mapColumns(fd: snapshot, start: 256 + alignedRootLength, copying: nil) }
++            }
++        }
++        return saved
+     }
+-    private func saveLocked(to path: String) throws {
++    private var alignedRootLength: Int { (rootPath.utf8.count + 3) & ~3 }
++    private func saveLocked(to path: String, keep: ((Int32) -> Void)? = nil) throws {
+         let coverageData = try JSONEncoder().encode(coverage)
+         let dir = (path as NSString).deletingLastPathComponent
+         try FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
+         var fs = statfs()
+         if statfs(dir, &fs) != 0 { throw IndexPersistenceError.io(errno) }
+         if UInt64(fs.f_bavail) * UInt64(fs.f_bsize) < UInt64(fileLength) * 2 { throw IndexPersistenceError.noSpace }
+-        let tmp = path + ".tmp.\(getpid())"
+-        let fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0o600)
++        let tmp = path + ".tmp." + UUID().uuidString
++        let fd = open(tmp, O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0o600)
+         if fd < 0 { throw IndexPersistenceError.io(errno) }
+         defer { close(fd); unlink(tmp) }
+         func writeBytes(_ pointer: UnsafeRawPointer, _ length: Int) throws {
+@@ -35,28 +46,39 @@
+         header.replaceSubrange(0..<8, with: Array("SIFTIDX\0".utf8))
+         func put32(_ n: UInt32, _ pos: Int) { for i in 0..<4 { header[pos+i] = UInt8(truncatingIfNeeded: n >> (i*8)) } }
+         func put64(_ n: UInt64, _ pos: Int) { for i in 0..<8 { header[pos+i] = UInt8(truncatingIfNeeded: n >> (i*8)) } }
+-        put32(3, 8); put32(UInt32(coverageData.count), 116); put32(UInt32(count), 12); put64(UInt64(namesLen), 16); put32(UInt32(altCount), 24); put32(UInt32(rootPath.utf8.count), 28)
++        put32(4, 8); put32(UInt32(coverageData.count), 116); put32(UInt32(count), 12); put64(UInt64(namesLen), 16); put32(UInt32(altCount), 24); put32(UInt32(rootPath.utf8.count), 28)
+         put64(UInt64(altLen), 32); put64(lastEventId, 40); put64(configFingerprint, 48); put64(scanFinishedAt, 56)
+         for (i,b) in fsEventsUUID.utf8.prefix(40).enumerated() { header[64+i] = b }
+         put64(scopeFingerprint, 120)
+         put32(homeIndex, 104); put32(deletedCount, 108); header[112] = caseSensitiveNames ? 1 : 0
+         try header.withUnsafeBytes { try writeBytes($0.baseAddress!, 256) }
+         let root = Array(rootPath.utf8); try root.withUnsafeBytes { try writeBytes($0.baseAddress!, root.count) }
++        var padding: UInt32 = 0
++        try writeBytes(&padding, alignedRootLength - root.count)
+         try writeBytes(nameOff, (count+1)*4); try writeBytes(parent, count*4); try writeBytes(sizeC, count*4); try writeBytes(mtime, count*4)
+         try writeBytes(flags, count); try writeBytes(depth, count); try writeBytes(kind, count); try writeBytes(names, namesLen)
+         try writeBytes(altOff, (altCount+1)*4); try writeBytes(altOwner, altCount*4); try writeBytes(altNames, altLen)
+         try coverageData.withUnsafeBytes { try writeBytes($0.baseAddress!, $0.count) }
+         if fsync(fd) != 0 { throw IndexPersistenceError.io(errno) }
+         if rename(tmp, path) != 0 { throw IndexPersistenceError.io(errno) }
++        keep?(fd)
+     }
+     public static func load(from path: String) -> IndexStore? {
+-        guard let data = try? Data(contentsOf: URL(fileURLWithPath: path), options: .mappedIfSafe), data.count >= 256 else { return nil }
+-        return data.withUnsafeBytes { raw -> IndexStore? in
+-            let p = raw.bindMemory(to: UInt8.self)
++        let fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW)
++        guard fd >= 0 else { return nil }
++        defer { close(fd) }
++        var info = stat()
++        guard fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG, info.st_size >= 256 else { return nil }
++        let length = Int(info.st_size)
++        guard let base = mmap(nil, length, PROT_READ, MAP_PRIVATE, fd, 0), base != MAP_FAILED else { return nil }
++        defer { munmap(base, length) }
++        let data = UnsafeRawBufferPointer(start: base, count: length)
++        return { () -> IndexStore? in
++            let p = data.bindMemory(to: UInt8.self)
+             guard p.prefix(8).elementsEqual(Array("SIFTIDX\0".utf8)) else { return nil }
+             func u32(_ at: Int) -> UInt32 { (0..<4).reduce(0) { $0 | UInt32(p[at+$1]) << ($1*8) } }
+             func u64(_ at: Int) -> UInt64 { (0..<8).reduce(0) { $0 | UInt64(p[at+$1]) << ($1*8) } }
+-            guard (u32(8) == 2 || u32(8) == 3), p[112] <= 1 else { return nil }
++            guard ((2...4).contains(u32(8))), p[112] <= 1 else { return nil }
+             guard let count = Int(exactly: u32(12)),
+                   let namesLen = Int(exactly: u64(16)),
+                   let altCount = Int(exactly: u32(24)),
+@@ -68,6 +90,7 @@
+                 let (value, overflow) = lhs.multipliedReportingOverflow(by: rhs)
+                 return overflow ? nil : value
+             }
++            let storedRootLength = u32(8) == 4 ? (rootLen + 3) & ~3 : rootLen
+             var expected = 256
+             func addExpected(_ value: Int) -> Bool {
+                 let (sum, overflow) = expected.addingReportingOverflow(value)
+@@ -80,21 +103,20 @@
+                   let entryFlagBytes = multiplied(count, 3),
+                   let altOffBytes = multiplied(altCount + 1, 4),
+                   let altOwnerBytes = multiplied(altCount, 4),
+-                  addExpected(rootLen), addExpected(nameOffBytes), addExpected(entryWordBytes),
++                  addExpected(storedRootLength), addExpected(nameOffBytes), addExpected(entryWordBytes),
+                   addExpected(entryFlagBytes), addExpected(namesLen), addExpected(altOffBytes),
+                   addExpected(altOwnerBytes), addExpected(altLen) else { return nil }
+-            let coverageLength = u32(8) == 3 ? Int(u32(116)) : 0
++            let coverageLength = u32(8) >= 3 ? Int(u32(116)) : 0
+             guard coverageLength <= 200_000, addExpected(coverageLength) else { return nil }
+             guard expected == data.count else { return nil }
+             var pos = 256
+-            let root = String(decoding: p[pos..<(pos+rootLen)], as: UTF8.self); pos += rootLen
++            let root = String(decoding: p[pos..<(pos+rootLen)], as: UTF8.self); pos += storedRootLength
+             let homeIndex = u32(104), deletedCount = u32(108)
+             let caseSensitiveNames = p[112] == 1
+             let s = IndexStore(rootPath: root, count: count, namesLen: namesLen, altCount: altCount, altLen: altLen, fingerprint: u64(48), homeIndex: homeIndex, finishedAt: u64(56), caseSensitiveNames: caseSensitiveNames)
+-            func copy(_ dst: UnsafeMutableRawPointer, _ n: Int) { if n > 0 { memcpy(dst, p.baseAddress!.advanced(by: pos), n) }; pos += n }
+-            copy(s.nameOff, (count+1)*4); copy(s.parent, count*4); copy(s.sizeC, count*4); copy(s.mtime, count*4)
+-            copy(s.flags, count); copy(s.depth, count); copy(s.kind, count); copy(s.names, namesLen)
+-            copy(s.altOff, (altCount+1)*4); copy(s.altOwner, altCount*4); copy(s.altNames, altLen)
++            s.needsAlignment = u32(8) < 4 && !pos.isMultiple(of: 4) && count >= Int(getpagesize())
++            s.mapColumns(fd: fd, start: pos, copying: base)
++            pos = expected - coverageLength
+             if coverageLength > 0 {
+                 guard let coverage = try? JSONDecoder().decode(CoverageStats.self, from: Data(p[pos..<(pos + coverageLength)])),
+                       coverage.buckets.values.allSatisfy({ $0.examples.count <= 5 && $0.examples.allSatisfy { $0.utf8.count <= 4096 } }) else { return nil }
+@@ -105,6 +127,6 @@
+             s.lastEventId = u64(40); s.deletedCount = deletedCount; s.liveCount = count - Int(deletedCount)
+             s.fsEventsUUID = String(decoding: p[64..<104].prefix(while: { $0 != 0 }), as: UTF8.self)
+             return s
+-        }
++        }()
+     }
+ }
+--- a/Searcher.swift
++++ b/Searcher.swift
+@@ -7,6 +7,8 @@
+     public var ascending: Bool = false
+     public var kind: UInt8? = nil
+     public var pinyin: Bool = true
++    // A bounded result is for presentation only, never a narrowing candidate.
++    public var pageLimit: Int?
+     public init(sort: SortKey = .relevance, ascending: Bool = false, kind: UInt8? = nil, pinyin: Bool = true) {
+         self.sort = sort; self.ascending = ascending; self.kind = kind; self.pinyin = pinyin
+     }
+@@ -211,7 +213,7 @@
+             let candidateCount = narrowed ? previous!.items.count : store.count - 1
+             let plan = makePlan(query, store: store, pinyin: options.pinyin)
+             let cores = max(1, ProcessInfo.processInfo.activeProcessorCount)
+-            let chunkSize = narrowed ? 65536 : max(65536, store.count / (cores * 4))
++            let chunkSize = narrowed || options.pageLimit != nil ? 65536 : max(65536, store.count / (cores * 4))
+             let chunkCount = max(0, (candidateCount + chunkSize - 1) / chunkSize)
+             if chunkCount == 0 { return SearchResult(store: store, query: query, options: options, items: [], total: 0, sortedCount: 0, elapsedMs: (CFAbsoluteTimeGetCurrent()-started)*1000, scores: [], isNarrowed: narrowed) }
+             let workers = min(cores, chunkCount)
+@@ -256,6 +258,13 @@
+             if narrowed { previous!.items.withUnsafeBufferPointer { run($0) } } else { run(nil) }
+             if (0..<workers).contains(where: { cancelled[$0] != 0 }) || isCancelled() { return nil }
+             let total = (0..<chunkCount).reduce(0) { $0 + results[$1].total }
++            if let limit = options.pageLimit, (1...5000).contains(limit) {
++                let top = mergeTop(results, count: chunkCount, limit: limit, options: options, store: store)
++                guard !isCancelled() else { return nil }
++                return SearchResult(store: store, query: query, options: options, items: top.map(\.id),
++                    total: total, sortedCount: top.count, elapsedMs: (CFAbsoluteTimeGetCurrent()-started)*1000,
++                    scores: options.sort == .relevance ? top.map(\.score) : [])
++            }
+             let large = total > 200_000
+             var items: [UInt32] = [], scores: [Int32] = []
+             if !large { items.reserveCapacity(total) }
+@@ -306,7 +315,7 @@
+     }
+
+     private static func canNarrow(_ query: Query, options: SearchOptions, store: IndexStore, previous: SearchResult) -> Bool {
+-        guard previous.store === store, previous.storeVersion == store.version,
++        guard previous.options.pageLimit == nil, previous.store === store, previous.storeVersion == store.version,
+               previous.options.kind == options.kind, previous.options.pinyin == options.pinyin,
+               !previous.query.isEmpty, !previous.query.isTimeDependent,
+               query.clauses.count >= previous.query.clauses.count else { return false }
+@@ -523,6 +532,13 @@
+         let count = scratch.ranked.count
+         var result = ChunkResult()
+         result.total = count
++        if let limit = options.pageLimit, (1...5000).contains(limit) {
++            bestK(scratch.ranked, count: limit, options: options, store: store, heap: &scratch.heap)
++            result.sortedCount = scratch.heap.count
++            result.items = scratch.heap.map(\.id)
++            if options.sort == .relevance { result.scores = scratch.heap.map(\.score) }
++            return result
++        }
+         result.original.reserveCapacity(count)
+         result.original.append(contentsOf: scratch.ranked)
+         let prefixCapacity = sortAll || count <= 50_000 ? count : min(count, 5000)
+--- a/SearchSources.swift
++++ b/SearchSources.swift
+@@ -45,13 +45,13 @@
+         func searchSource(_ i: Int) {
+             let source = sources[i]
+             if isCancelled() { return }
+-            if let cached = caches[source.id]?.lookup(query: query, options: options, store: source.store) { slots[i] = cached; return }
++            if options.pageLimit == nil, let cached = caches[source.id]?.lookup(query: query, options: options, store: source.store) { slots[i] = cached; return }
+             let old = previous.flatMap { result -> SearchResult? in
+                 guard let position = result.sources.firstIndex(where: { $0.id == source.id && $0.store === source.store }) else { return nil }
+                 return result.results[position]
+             }
+             slots[i] = Searcher.search(query, options: options, in: source.store, previous: old, isCancelled: isCancelled)
+-            if let result = slots[i] { caches[source.id]?.insert(result) }
++            if options.pageLimit == nil, let result = slots[i] { caches[source.id]?.insert(result) }
+         }
+         if sources.count == 1 { searchSource(0) }
+         else { DispatchQueue.concurrentPerform(iterations: sources.count, execute: searchSource) }
+@@ -63,7 +63,8 @@
+             if i < stores.count { return stores[i].read { mergeLocked(i + 1) } }
+             guard !isCancelled(), results.indices.allSatisfy({ results[$0].storeVersion == stores[$0].version }) else { return nil }
+             let total = results.reduce(0) { $0 + $1.total }
+-            let limit = query.isEmpty ? min(200, total) : (total > 200_000 ? min(5000, total) : total)
++            let bounded = options.pageLimit.flatMap { (1...5000).contains($0) ? $0 : nil }
++            let limit = query.isEmpty ? min(200, total) : min(bounded ?? (total > 200_000 ? 5000 : total), total)
+             struct Head { var source: Int, position: Int }
+             func better(_ a: Head, _ b: Head) -> Bool {
+                 let x = results[a.source].items[a.position], y = results[b.source].items[b.position]
+@@ -86,7 +87,7 @@
+                 return a.source == b.source ? x < y : a.source < b.source
+             }
+             var heap: [Head] = [], items: [SearchHit] = []
+-            items.reserveCapacity(query.isEmpty ? limit : total)
++            items.reserveCapacity(query.isEmpty || bounded != nil ? limit : total)
+             for source in results.indices where results[source].sortedCount > 0 {
+                 heap.append(Head(source: source, position: 0))
+                 var child = heap.count - 1
+@@ -114,7 +115,7 @@
+             }
+             let sortedCount = items.count
+             // Keep every match, including each source's unsorted tail, for narrowing.
+-            for source in results.indices where !query.isEmpty {
++            for source in results.indices where !query.isEmpty && bounded == nil {
+                 for position in consumed[source]..<results[source].items.count {
+                     if position & 4095 == 0 && isCancelled() { return nil }
+                     items.append(SearchHit(sourceIndex: source, entryID: results[source].items[position]))
